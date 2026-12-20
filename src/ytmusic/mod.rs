@@ -16,10 +16,9 @@ use crate::types::Track;
 use auth::{AuthState, CookieAuth, YT_MUSIC_ORIGIN};
 use parse::{
     is_signin_required, parse_album_browse, parse_artist_browse, parse_lyrics,
-    parse_mood_category_playlists, parse_moods_index,
-    parse_playlist_browse, parse_radio_next, parse_related_tracks, parse_responsive_item,
-    parse_search, parse_watch_tabs, AlbumPage, ArtistPage, LyricsResult, MoodCategory,
-    PlaylistPage, SearchItem, SearchPage,
+    parse_mood_category_playlists, parse_moods_index, parse_playlist_browse, parse_radio_next,
+    parse_related_tracks, parse_responsive_item, parse_search, parse_watch_tabs, AlbumPage,
+    ArtistPage, LyricsResult, MoodCategory, PlaylistPage, SearchItem, SearchPage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

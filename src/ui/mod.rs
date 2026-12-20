@@ -21,9 +21,60 @@ use ratatui::Terminal;
 use serde_json::{json, Value};
 pub use state::{ActiveTab, UiState};
 use std::io;
+use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 pub use theme::{ColorMode, Theme, ThemeKind};
 pub use views::render;
+
+/// Background RPC completion sent back to the UI loop so the terminal never
+/// freezes waiting on `deckd` and daemon errors are NEVER silently swallowed.
+pub struct ActionOutcome {
+    pub method: String,
+    pub resp: Result<Value, String>,
+}
+
+/// Canonical parameter builder shared between keybinds, palette, and tests.
+/// Guarantees UI payloads ALWAYS match `src/daemon/server.rs` contracts.
+pub fn build_action_params(action: &str) -> Option<(&'static str, Value)> {
+    match action {
+        "toggle" => Some(("toggle", json!({}))),
+        "next" => Some(("next", json!({}))),
+        "prev" => Some(("prev", json!({}))),
+        "stop" => Some(("stop", json!({}))),
+        "undo" => Some(("undo", json!({}))),
+        "seek:back" => Some(("seek", json!({ "delta": -10.0 }))),
+        "seek:fwd" => Some(("seek", json!({ "delta": 10.0 }))),
+        "vol:up" => Some(("volume", json!({ "delta": 5 }))),
+        "vol:down" => Some(("volume", json!({ "delta": -5 }))),
+        "shuffle:toggle" => Some(("queue_shuffle", json!({ "mode": "toggle" }))),
+        "clear:played" => Some(("queue_clear", json!({ "played": true }))),
+        "sleep:30" => Some(("sleep", json!({ "minutes": 30 }))),
+        "sleep:60" => Some(("sleep", json!({ "minutes": 60 }))),
+        "sleep:off" => Some(("sleep", json!({ "minutes": null }))),
+        s if s.starts_with("eq:") => Some(("eq", json!({ "preset": &s[3..] }))),
+        _ => None,
+    }
+}
+
+fn spawn_human_action(
+    paths: &Paths,
+    action_tx: &Sender<ActionOutcome>,
+    method: &str,
+    mut params: Value,
+) {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("actor")
+            .or_insert_with(|| Value::String("human".to_string()));
+    }
+    let p = paths.clone();
+    let tx = action_tx.clone();
+    let m = method.to_string();
+    std::thread::spawn(move || {
+        let client = SocketClient::new(p);
+        let resp = client.call(&m, params);
+        let _ = tx.send(ActionOutcome { method: m, resp });
+    });
+}
 
 /// Attach the interactive TUI to the running daemon over Unix socket.
 pub fn run_tui(paths: &Paths) -> Result<(), String> {
@@ -48,6 +99,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     refresh_proposals(&mut state, &client);
     refresh_lyrics(&mut state, &client);
     let rx = client.subscribe_events();
+    let (action_tx, action_rx) = channel::<ActionOutcome>();
     let mode = ColorMode::detect();
     let use_kitty_art = kitty_art::supports_kitty_graphics();
     let cache_dir = paths.cache_dir.clone();
@@ -74,6 +126,38 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                     UiEvent::Disconnected(msg) => {
                         state.connected = false;
                         state.status_message = Some(format!("Disconnected: {msg}"));
+                    }
+                }
+            }
+            // Surface real daemon errors instead of swallowing them silently!
+            while let Ok(outcome) = action_rx.try_recv() {
+                match outcome.resp {
+                    Ok(v) => {
+                        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let msg = v
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("request rejected");
+                            state.status_message = Some(format!("ERR ({}): {msg}", outcome.method));
+                        } else if let Some(d) = v.get("data") {
+                            if matches!(
+                                outcome.method.as_str(),
+                                "status"
+                                    | "toggle"
+                                    | "pause"
+                                    | "resume"
+                                    | "stop"
+                                    | "next"
+                                    | "prev"
+                                    | "play"
+                                    | "queue.jump"
+                            ) {
+                                state.apply_status(d);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        state.status_message = Some(format!("ERR ({}): {e}", outcome.method));
                     }
                 }
             }
@@ -131,7 +215,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
             if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
                 if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                    if handle_key(&mut state, &client, key) {
+                    if handle_key(&mut state, &client, paths, &action_tx, key) {
                         break;
                     }
                 }
@@ -149,7 +233,13 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     result
 }
 
-fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool {
+fn handle_key(
+    state: &mut UiState,
+    client: &SocketClient,
+    paths: &Paths,
+    action_tx: &Sender<ActionOutcome>,
+    key: KeyEvent,
+) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
     }
@@ -174,7 +264,7 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
             KeyCode::Enter => {
                 let matches = state.filtered_palette();
                 if let Some(act) = matches.get(state.palette_cursor) {
-                    run_palette_action(state, client, act.id);
+                    run_palette_action(state, paths, action_tx, act.id);
                 }
                 state.palette_open = false;
             }
@@ -254,22 +344,22 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
             state.palette_cursor = 0;
         }
         KeyCode::Char(' ') => {
-            let _ = client.human_call("toggle", json!({}));
+            spawn_human_action(paths, action_tx, "toggle", json!({}));
         }
         KeyCode::Char('n') if state.pending_proposals.is_empty() => {
-            let _ = client.human_call("next", json!({}));
+            spawn_human_action(paths, action_tx, "next", json!({}));
         }
         KeyCode::Char('n') => {
             if let Some(p) = state.pending_proposals.first() {
                 let tok = p.token.clone();
-                let _ = client.human_call("yt_reject", json!({ "token": tok }));
+                spawn_human_action(paths, action_tx, "yt_reject", json!({ "token": tok }));
                 state.pending_proposals.remove(0);
             }
         }
         KeyCode::Char('y') if !state.pending_proposals.is_empty() => {
             if let Some(p) = state.pending_proposals.first() {
                 let tok = p.token.clone();
-                let _ = client.human_call("yt_apply", json!({ "token": tok }));
+                spawn_human_action(paths, action_tx, "yt_apply", json!({ "token": tok }));
                 state.pending_proposals.remove(0);
             }
         }
@@ -277,22 +367,30 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
             state.inspect_proposal = !state.inspect_proposal;
         }
         KeyCode::Char('p') => {
-            let _ = client.human_call("prev", json!({}));
+            spawn_human_action(paths, action_tx, "prev", json!({}));
         }
         KeyCode::Char('s') => {
-            let _ = client.human_call("stop", json!({}));
+            spawn_human_action(paths, action_tx, "stop", json!({}));
         }
         KeyCode::Left => {
-            let _ = client.human_call("seek", json!({ "target": "-10" }));
+            if let Some((m, p)) = build_action_params("seek:back") {
+                spawn_human_action(paths, action_tx, m, p);
+            }
         }
         KeyCode::Right => {
-            let _ = client.human_call("seek", json!({ "target": "+10" }));
+            if let Some((m, p)) = build_action_params("seek:fwd") {
+                spawn_human_action(paths, action_tx, m, p);
+            }
         }
         KeyCode::Char('+') | KeyCode::Char('=') => {
-            let _ = client.human_call("volume", json!({ "value": "+5" }));
+            if let Some((m, p)) = build_action_params("vol:up") {
+                spawn_human_action(paths, action_tx, m, p);
+            }
         }
         KeyCode::Char('-') => {
-            let _ = client.human_call("volume", json!({ "value": "-5" }));
+            if let Some((m, p)) = build_action_params("vol:down") {
+                spawn_human_action(paths, action_tx, m, p);
+            }
         }
         KeyCode::Char('1') => state.tab = ActiveTab::Queue,
         KeyCode::Char('2') => {
@@ -424,14 +522,19 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
         KeyCode::Char('d') => {
             if let Some(item) = state.queue.get(state.queue_cursor) {
                 let id = item.item_id;
-                let _ = client.human_call("queue_rm", json!({ "target": id.to_string() }));
+                spawn_human_action(paths, action_tx, "queue_rm", json!({ "item_id": id }));
             }
         }
         KeyCode::Char('c') => {
-            let _ = client.human_call("queue_clear", json!({ "played": true }));
+            spawn_human_action(paths, action_tx, "queue_clear", json!({ "played": true }));
         }
         KeyCode::Char('S') => {
-            let _ = client.human_call("queue_shuffle", json!({ "mode": "toggle" }));
+            spawn_human_action(
+                paths,
+                action_tx,
+                "queue_shuffle",
+                json!({ "mode": "toggle" }),
+            );
         }
         KeyCode::Char('r') => {
             let next = match state.repeat {
@@ -439,10 +542,10 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
                 crate::types::RepeatMode::All => "one",
                 crate::types::RepeatMode::One => "off",
             };
-            let _ = client.human_call("queue_repeat", json!({ "mode": next }));
+            spawn_human_action(paths, action_tx, "queue_repeat", json!({ "mode": next }));
         }
         KeyCode::Char('u') => {
-            let _ = client.human_call("undo", json!({}));
+            spawn_human_action(paths, action_tx, "undo", json!({}));
         }
         KeyCode::Char('t') => {
             state.theme_kind = state.theme_kind.next();
@@ -453,40 +556,32 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
     false
 }
 
-fn run_palette_action(state: &mut UiState, client: &SocketClient, id: &str) {
+fn run_palette_action(
+    state: &mut UiState,
+    paths: &Paths,
+    action_tx: &Sender<ActionOutcome>,
+    id: &str,
+) {
+    if let Some((method, params)) = build_action_params(id) {
+        spawn_human_action(paths, action_tx, method, params);
+        return;
+    }
     match id {
-        "toggle" | "next" | "prev" | "stop" | "undo" => {
-            let _ = client.human_call(id, json!({}));
-        }
-        "shuffle:toggle" => {
-            let _ = client.human_call("queue_shuffle", json!({ "mode": "toggle" }));
-        }
         "repeat:cycle" => {
             let next = match state.repeat {
                 crate::types::RepeatMode::Off => "all",
                 crate::types::RepeatMode::All => "one",
                 crate::types::RepeatMode::One => "off",
             };
-            let _ = client.human_call("queue_repeat", json!({ "mode": next }));
-        }
-        "clear:played" => {
-            let _ = client.human_call("queue_clear", json!({ "played": true }));
+            spawn_human_action(paths, action_tx, "queue_repeat", json!({ "mode": next }));
         }
         "normalize:toggle" => {
             let next = if state.normalize { "off" } else { "on" };
-            let _ = client.human_call("normalize", json!({ "mode": next }));
+            spawn_human_action(paths, action_tx, "normalize", json!({ "mode": next }));
         }
         "browse" => {
             state.tab = ActiveTab::Browse;
             state.browse_editing = true;
-        }
-        s if s.starts_with("eq:") => {
-            let preset = &s[3..];
-            let _ = client.human_call("eq", json!({ "preset": preset }));
-        }
-        s if s.starts_with("sleep:") => {
-            let arg = &s[6..];
-            let _ = client.human_call("sleep", json!({ "value": arg }));
         }
         "theme:native" => {
             state.theme_kind = ThemeKind::Native;

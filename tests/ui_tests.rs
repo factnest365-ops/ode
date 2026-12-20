@@ -141,3 +141,26 @@ fn helpers_and_event_reducer_work() {
     s.apply_event("human_override", &json!({}));
     assert!(s.status_message.as_deref().unwrap_or("").contains("Human"));
 }
+
+#[test]
+fn ui_action_params_match_daemon_contract() {
+    use deck::ui::build_action_params;
+    let (m, p) = build_action_params("seek:back").unwrap();
+    assert_eq!(m, "seek");
+    assert_eq!(p["delta"], -10.0);
+    let (m, p) = build_action_params("seek:fwd").unwrap();
+    assert_eq!(m, "seek");
+    assert_eq!(p["delta"], 10.0);
+    let (m, p) = build_action_params("vol:up").unwrap();
+    assert_eq!(m, "volume");
+    assert_eq!(p["delta"], 5);
+    let (m, p) = build_action_params("vol:down").unwrap();
+    assert_eq!(m, "volume");
+    assert_eq!(p["delta"], -5);
+    let (m, p) = build_action_params("sleep:30").unwrap();
+    assert_eq!(m, "sleep");
+    assert_eq!(p["minutes"], 30);
+    let (m, p) = build_action_params("sleep:off").unwrap();
+    assert_eq!(m, "sleep");
+    assert!(p["minutes"].is_null());
+}

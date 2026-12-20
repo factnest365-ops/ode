@@ -153,6 +153,14 @@ fn pump_macos_runloop(seconds: f64) {
     std::thread::sleep(Duration::from_secs_f64(seconds.max(0.01)));
 }
 
+struct PrefetchDone {
+    for_item_id: i64,
+    next_item_id: i64,
+    video_id: String,
+    source: String,
+    duration: Option<f64>,
+}
+
 struct Reducer {
     db: Db,
     app: AppState,
@@ -163,6 +171,7 @@ struct Reducer {
     idle_timeout_secs: u64,
     pending_next: Option<PendingNext>,
     prefetched_for: Option<i64>,
+    prefetch_rx: Option<std::sync::mpsc::Receiver<Option<PrefetchDone>>>,
     last_progress: Instant,
     proposal_counter: u64,
     yt: crate::ytmusic::InnerTubeClient,
@@ -250,6 +259,25 @@ impl Reducer {
 
     fn emit_state(&self) {
         self.emit("state_changed", self.status_data());
+    }
+
+    fn emit_queue_updated(&self) {
+        let items_json: Vec<Value> = self
+            .app
+            .queue
+            .iter()
+            .take(200)
+            .map(Self::item_json)
+            .collect();
+        self.emit(
+            "queue_updated",
+            json!({
+                "items": items_json,
+                "total": self.app.queue.len(),
+                "current_item_id": self.app.current_item_id,
+                "shuffle": self.app.shuffle,
+            }),
+        );
     }
 
     fn finish_history(&mut self, ratio: f64, skipped: bool) {
@@ -379,12 +407,21 @@ impl Reducer {
         self.finish_history(1.0, false);
         match self.app.advance_after_eof() {
             Some(idx) => {
-                let _ = self.start_chain_from(idx, 0.0);
+                if let Err(f) = self.start_chain_from(idx, 0.0) {
+                    self.emit(
+                        "error",
+                        json!({"code": f.code, "message": f.message, "retryable": f.retryable}),
+                    );
+                }
             }
             None => {
                 self.backend.stop();
                 self.app.state = PlayState::Stopped;
                 self.app.position_secs = 0.0;
+                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                    playing: false,
+                    pos_secs: Some(0.0),
+                });
                 self.persist();
                 self.emit_state();
             }
@@ -438,6 +475,37 @@ impl Reducer {
     }
 
     fn maybe_prefetch(&mut self) {
+        // First harvest any completed background prefetch (non-blocking!).
+        let done = if let Some(rx) = &self.prefetch_rx {
+            match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.prefetch_rx = None;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(res) = done {
+            self.prefetch_rx = None;
+            if let Some(pf) = res {
+                // Only attach if the current track hasn't changed while resolving.
+                if self.app.current_item_id == Some(pf.for_item_id) {
+                    if !pf.video_id.is_empty() {
+                        self.yt.cache_stream_url(&pf.video_id, pf.source.clone());
+                    }
+                    if self.backend.load_next(&pf.source, pf.duration).is_ok() {
+                        self.pending_next = Some(PendingNext {
+                            item_id: pf.next_item_id,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
         if self.pending_next.is_some() || self.prefetched_for == self.app.current_item_id {
             return;
         }
@@ -474,17 +542,49 @@ impl Reducer {
             }
         };
         let item = self.app.queue[candidate_idx].clone();
-        // Mark attempted first: a slow/blocking yt-dlp resolve must not be
-        // re-entered on every tick.
         self.prefetched_for = Some(cur_id);
-        if let Ok(source) = self.resolve_source(&item) {
-            let dur = item.track.duration_secs.map(|d| d as f64);
-            if self.backend.load_next(&source, dur).is_ok() {
+        let dur = item.track.duration_secs.map(|d| d as f64);
+
+        // Local file or cached stream URL: attach immediately with zero blocking.
+        if item.track.is_local() {
+            let path = item.track.source_url.clone();
+            if std::path::Path::new(&path).is_file() && self.backend.load_next(&path, dur).is_ok() {
                 self.pending_next = Some(PendingNext {
                     item_id: item.item_id,
                 });
             }
+            return;
         }
+        if let Some((cached, _)) = self.yt.resolve_stream_fast(&item.track.source_id) {
+            if self.backend.load_next(&cached, dur).is_ok() {
+                self.pending_next = Some(PendingNext {
+                    item_id: item.item_id,
+                });
+            }
+            return;
+        }
+
+        // Resolve via yt-dlp on a background thread so pause/vol/seek/F8 NEVER stall!
+        let (tx, rx) = channel();
+        let canonical = item.track.source_url.clone();
+        let vid = item.track.source_id.clone();
+        let next_item_id = item.item_id;
+        std::thread::Builder::new()
+            .name("deck-prefetch".to_string())
+            .spawn(move || {
+                let out = resolve_stream_url(&canonical)
+                    .ok()
+                    .map(|source| PrefetchDone {
+                        for_item_id: cur_id,
+                        next_item_id,
+                        video_id: vid,
+                        source,
+                        duration: dur,
+                    });
+                let _ = tx.send(out);
+            })
+            .ok();
+        self.prefetch_rx = Some(rx);
     }
 
     /// Returns true when the daemon should shut down (idle timeout).
@@ -949,7 +1049,7 @@ impl Reducer {
                         let item = self.app.add_item(track, "agent", next);
                         self.audit("queue_add", input);
                         self.persist();
-                        self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                        self.emit_queue_updated();
                         ok(Self::item_json(&item))
                     }
                     Err(f) => f.to_envelope(),
@@ -981,10 +1081,7 @@ impl Reducer {
                                     Some(_) => {
                                         self.audit("queue_rm", &id.to_string());
                                         self.persist();
-                                        self.emit(
-                                            "queue_updated",
-                                            json!({"items": self.app.queue.len()}),
-                                        );
+                                        self.emit_queue_updated();
                                         ok(json!({"removed_item_id": id}))
                                     }
                                     None => err("not_found", "queue item not found", false),
@@ -1004,7 +1101,7 @@ impl Reducer {
                         if self.app.move_item((f - 1) as usize, (t - 1) as usize) {
                             self.audit("queue_mv", &format!("{f}->{t}"));
                             self.persist();
-                            self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                            self.emit_queue_updated();
                             ok(json!({"from": f, "to": t}))
                         } else {
                             err("not_found", "queue index out of range", false)
@@ -1031,7 +1128,7 @@ impl Reducer {
                 self.app.clear(played);
                 self.audit("queue_clear", if played { "played" } else { "all" });
                 self.persist();
-                self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                self.emit_queue_updated();
                 self.emit_state();
                 ok(json!({"queue_len": self.app.queue.len()}))
             }
@@ -1051,7 +1148,7 @@ impl Reducer {
                     self.app.shuffle_queue(seed);
                 }
                 self.persist();
-                self.emit("queue_updated", json!({"shuffle": on}));
+                self.emit_queue_updated();
                 ok(json!({"shuffle": on}))
             }
             "queue.repeat" => {
@@ -1395,7 +1492,7 @@ impl Reducer {
                                 &format!("vibe={vibe} seed={seed_id} count={added}"),
                             );
                             self.persist();
-                            self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                            self.emit_queue_updated();
                             ok(json!({"vibe": vibe, "seed": seed_id, "added": added}))
                         }
                         Err(e) => err(e.code(), &e.message(), e.retryable()),
@@ -2108,6 +2205,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             idle_timeout_secs: idle_secs,
             pending_next: None,
             prefetched_for: None,
+            prefetch_rx: None,
             last_progress: Instant::now(),
             proposal_counter: 0,
             yt,
