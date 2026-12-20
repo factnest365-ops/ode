@@ -1,0 +1,504 @@
+//! Pure UI state & event reducer for the attachable `ratatui` client.
+//!
+//! Zero direct DB, mpv, or ffmpeg ownership — mirrors daemon JSON events only.
+
+use crate::types::{EqPreset, PlayState, QueueItem, RepeatMode, Track};
+use crate::ui::theme::ThemeKind;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Queue,
+    Lyrics,
+    Browse,
+    Library,
+    Activity,
+}
+
+impl ActiveTab {
+    pub const ALL: [ActiveTab; 5] = [
+        ActiveTab::Queue,
+        ActiveTab::Lyrics,
+        ActiveTab::Browse,
+        ActiveTab::Library,
+        ActiveTab::Activity,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            ActiveTab::Queue => 0,
+            ActiveTab::Lyrics => 1,
+            ActiveTab::Browse => 2,
+            ActiveTab::Library => 3,
+            ActiveTab::Activity => 4,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ActiveTab::Queue => "1 Queue",
+            ActiveTab::Lyrics => "2 Lyrics",
+            ActiveTab::Browse => "3 Browse",
+            ActiveTab::Library => "4 Library",
+            ActiveTab::Activity => "5 Activity",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LrcLine {
+    pub time_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposalSummary {
+    pub token: String,
+    pub action: String,
+    pub target_json: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditLine {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub result: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowseResult {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub section: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteAction {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+pub fn default_palette_actions() -> Vec<PaletteAction> {
+    vec![
+        PaletteAction {
+            id: "toggle",
+            label: "Playback: Play / Pause",
+            hint: "Space",
+        },
+        PaletteAction {
+            id: "next",
+            label: "Playback: Next Track",
+            hint: "n",
+        },
+        PaletteAction {
+            id: "prev",
+            label: "Playback: Previous Track",
+            hint: "p",
+        },
+        PaletteAction {
+            id: "stop",
+            label: "Playback: Stop",
+            hint: "s",
+        },
+        PaletteAction {
+            id: "eq:flat",
+            label: "EQ Preset: Flat",
+            hint: "",
+        },
+        PaletteAction {
+            id: "eq:bass",
+            label: "EQ Preset: Bass",
+            hint: "",
+        },
+        PaletteAction {
+            id: "eq:vocal",
+            label: "EQ Preset: Vocal",
+            hint: "",
+        },
+        PaletteAction {
+            id: "eq:bright",
+            label: "EQ Preset: Bright",
+            hint: "",
+        },
+        PaletteAction {
+            id: "eq:night",
+            label: "EQ Preset: Night",
+            hint: "",
+        },
+        PaletteAction {
+            id: "eq:off",
+            label: "EQ Preset: Off",
+            hint: "",
+        },
+        PaletteAction {
+            id: "normalize:toggle",
+            label: "Audio: Toggle Loudness Normalize",
+            hint: "",
+        },
+        PaletteAction {
+            id: "sleep:30",
+            label: "Sleep Timer: 30 minutes",
+            hint: "",
+        },
+        PaletteAction {
+            id: "sleep:60",
+            label: "Sleep Timer: 60 minutes",
+            hint: "",
+        },
+        PaletteAction {
+            id: "sleep:off",
+            label: "Sleep Timer: Off",
+            hint: "",
+        },
+        PaletteAction {
+            id: "shuffle:toggle",
+            label: "Queue: Toggle Shuffle",
+            hint: "S",
+        },
+        PaletteAction {
+            id: "repeat:cycle",
+            label: "Queue: Cycle Repeat Mode",
+            hint: "r",
+        },
+        PaletteAction {
+            id: "clear:played",
+            label: "Queue: Clear Played Items",
+            hint: "c",
+        },
+        PaletteAction {
+            id: "theme:bakelite",
+            label: "Theme: Bakelite (Dark Refined)",
+            hint: "",
+        },
+        PaletteAction {
+            id: "theme:light",
+            label: "Theme: Studio Light",
+            hint: "",
+        },
+        PaletteAction {
+            id: "theme:native",
+            label: "Theme: Terminal Native",
+            hint: "",
+        },
+        PaletteAction {
+            id: "undo",
+            label: "Activity: Undo Last Action",
+            hint: "u",
+        },
+        PaletteAction {
+            id: "browse",
+            label: "Browse: Search YT Music / Import Spotify",
+            hint: "/",
+        },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct UiState {
+    pub state: PlayState,
+    pub current: Option<QueueItem>,
+    pub queue: Vec<QueueItem>,
+    pub queue_cursor: usize,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    pub volume: u8,
+    pub speed: f32,
+    pub eq: EqPreset,
+    pub normalize: bool,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub active_mood: Option<String>,
+    pub active_radio_seed: Option<String>,
+    pub rss_kb: Option<u64>,
+    pub tab: ActiveTab,
+    pub theme_kind: ThemeKind,
+    pub synced_lyrics: Vec<LrcLine>,
+    pub plain_lyrics: Option<String>,
+    pub browse_query: String,
+    pub browse_editing: bool,
+    pub browse_results: Vec<BrowseResult>,
+    pub browse_cursor: usize,
+    pub library_items: Vec<LibraryEntry>,
+    pub library_cursor: usize,
+    pub audit_log: Vec<AuditLine>,
+    pub pending_proposals: Vec<ProposalSummary>,
+    pub inspect_proposal: bool,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_cursor: usize,
+    pub help_open: bool,
+    pub status_message: Option<String>,
+    pub connected: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        UiState {
+            state: PlayState::Stopped,
+            current: None,
+            queue: Vec::new(),
+            queue_cursor: 0,
+            position_secs: 0.0,
+            duration_secs: None,
+            volume: 80,
+            speed: 1.0,
+            eq: EqPreset::Flat,
+            normalize: true,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            active_mood: None,
+            active_radio_seed: None,
+            rss_kb: None,
+            tab: ActiveTab::Queue,
+            theme_kind: ThemeKind::Bakelite,
+            synced_lyrics: Vec::new(),
+            plain_lyrics: None,
+            browse_query: String::new(),
+            browse_editing: false,
+            browse_results: Vec::new(),
+            browse_cursor: 0,
+            library_items: Vec::new(),
+            library_cursor: 0,
+            audit_log: Vec::new(),
+            pending_proposals: Vec::new(),
+            inspect_proposal: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_cursor: 0,
+            help_open: false,
+            status_message: None,
+            connected: false,
+        }
+    }
+}
+
+impl UiState {
+    pub fn apply_status(&mut self, data: &Value) {
+        self.connected = true;
+        if let Some(s) = data.get("state").and_then(Value::as_str) {
+            self.state = match s {
+                "playing" => PlayState::Playing,
+                "paused" => PlayState::Paused,
+                _ => PlayState::Stopped,
+            };
+        }
+        if let Some(pos) = data.get("position_secs").and_then(Value::as_f64) {
+            self.position_secs = pos;
+        }
+        if let Some(dur) = data.get("duration_secs").and_then(Value::as_f64) {
+            self.duration_secs = Some(dur);
+        }
+        if let Some(v) = data.get("volume").and_then(Value::as_u64) {
+            self.volume = v.min(100) as u8;
+        }
+        if let Some(sp) = data.get("speed").and_then(Value::as_f64) {
+            self.speed = sp as f32;
+        }
+        if let Some(eq) = data.get("eq").and_then(Value::as_str) {
+            if let Some(p) = EqPreset::parse(eq) {
+                self.eq = p;
+            }
+        }
+        if let Some(n) = data.get("normalize").and_then(Value::as_bool) {
+            self.normalize = n;
+        }
+        if let Some(sh) = data.get("shuffle").and_then(Value::as_bool) {
+            self.shuffle = sh;
+        }
+        if let Some(rep) = data.get("repeat").and_then(Value::as_str) {
+            self.repeat = RepeatMode::from_str_lossy(rep);
+        }
+        if let Some(rss) = data.get("rss_kb").and_then(Value::as_u64) {
+            self.rss_kb = Some(rss);
+        }
+        if let Some(mood) = data.get("active_mood").and_then(Value::as_str) {
+            self.active_mood = Some(mood.to_string());
+        }
+        if let Some(seed) = data.get("active_radio_seed").and_then(Value::as_str) {
+            self.active_radio_seed = Some(seed.to_string());
+        }
+        if let Some(cur) = data.get("current") {
+            if cur.is_null() {
+                self.current = None;
+            } else if let Ok(item) = serde_json::from_value::<QueueItem>(cur.clone()) {
+                self.duration_secs = self
+                    .duration_secs
+                    .or_else(|| item.track.duration_secs.map(|d| d as f64));
+                self.current = Some(item);
+            }
+        }
+    }
+
+    pub fn apply_event(&mut self, event_name: &str, data: &Value) {
+        self.connected = true;
+        match event_name {
+            "state_changed" => self.apply_status(data),
+            "progress" => {
+                if let Some(pos) = data.get("position_secs").and_then(Value::as_f64) {
+                    self.position_secs = pos;
+                }
+                if let Some(dur) = data.get("duration_secs").and_then(Value::as_f64) {
+                    self.duration_secs = Some(dur);
+                }
+            }
+            "track_changed" => {
+                self.position_secs = data
+                    .get("position_secs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if let Some(track_val) = data.get("track") {
+                    if let Ok(track) = serde_json::from_value::<Track>(track_val.clone()) {
+                        self.duration_secs = track.duration_secs.map(|d| d as f64);
+                        let item_id = data.get("item_id").and_then(Value::as_i64).unwrap_or(0);
+                        self.current = Some(QueueItem {
+                            item_id,
+                            pos: 0,
+                            track_id: track.id.clone(),
+                            track,
+                            origin: "agent".to_string(),
+                            origin_detail: None,
+                            added_at: 0,
+                        });
+                    }
+                }
+                self.synced_lyrics.clear();
+                self.plain_lyrics = None;
+            }
+            "queue_updated" => {
+                if let Some(arr) = data.get("items").and_then(Value::as_array) {
+                    let parsed: Vec<QueueItem> = arr
+                        .iter()
+                        .filter_map(|v| serde_json::from_value::<QueueItem>(v.clone()).ok())
+                        .collect();
+                    if !parsed.is_empty() || arr.is_empty() {
+                        self.queue = parsed;
+                        if self.queue_cursor >= self.queue.len() {
+                            self.queue_cursor = self.queue.len().saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            "proposal_created" => {
+                if let Ok(p) = serde_json::from_value::<ProposalSummary>(data.clone()) {
+                    if !self.pending_proposals.iter().any(|x| x.token == p.token) {
+                        self.pending_proposals.push(p);
+                    }
+                }
+            }
+            "proposal_applied" | "proposal_rejected" => {
+                if let Some(tok) = data.get("token").and_then(Value::as_str) {
+                    self.pending_proposals.retain(|p| p.token != tok);
+                    if self.pending_proposals.is_empty() {
+                        self.inspect_proposal = false;
+                    }
+                }
+            }
+            "human_override" => {
+                self.status_message = Some("Human override applied".to_string());
+            }
+            "error" => {
+                if let Some(msg) = data.get("message").and_then(Value::as_str) {
+                    self.status_message = Some(format!("ERR: {msg}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn active_lyric_index(&self) -> Option<usize> {
+        if self.synced_lyrics.is_empty() {
+            return None;
+        }
+        let mut idx = 0usize;
+        for (i, line) in self.synced_lyrics.iter().enumerate() {
+            if line.time_secs <= self.position_secs {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        Some(idx)
+    }
+
+    pub fn filtered_palette(&self) -> Vec<PaletteAction> {
+        let all = default_palette_actions();
+        let q = self.palette_query.trim();
+        if q.is_empty() {
+            return all;
+        }
+        all.into_iter()
+            .filter(|a| fuzzy_matches(q, a.label) || fuzzy_matches(q, a.id))
+            .collect()
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m}:{s:02}")
+}
+
+/// Parse standard `[mm:ss.xx]` or `[mm:ss]` LRC lines into sorted `LrcLine`s.
+pub fn parse_lrc(lrc: &str) -> Vec<LrcLine> {
+    let mut out = Vec::new();
+    for raw in lrc.lines() {
+        let line = raw.trim();
+        if !line.starts_with('[') {
+            continue;
+        }
+        let Some(end) = line.find(']') else {
+            continue;
+        };
+        let stamp = &line[1..end];
+        let text = line[end + 1..].trim().to_string();
+        if let Some((m_str, s_str)) = stamp.split_once(':') {
+            if let (Ok(m), Ok(s)) = (m_str.parse::<u64>(), s_str.parse::<f64>()) {
+                out.push(LrcLine {
+                    time_secs: (m as f64) * 60.0 + s,
+                    text,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.time_secs
+            .partial_cmp(&b.time_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// Case-insensitive subsequence fuzzy match.
+pub fn fuzzy_matches(query: &str, candidate: &str) -> bool {
+    let q = query.to_ascii_lowercase();
+    let c = candidate.to_ascii_lowercase();
+    let mut it = c.chars();
+    for ch in q.chars().filter(|ch| !ch.is_whitespace()) {
+        if !it.any(|x| x == ch) {
+            return false;
+        }
+    }
+    true
+}
