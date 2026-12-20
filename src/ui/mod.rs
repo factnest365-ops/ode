@@ -44,6 +44,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
             state.apply_event("queue_updated", &json!({ "items": arr }));
         }
     }
+    refresh_proposals(&mut state, &client);
+    refresh_lyrics(&mut state, &client);
     let rx = client.subscribe_events();
     let mode = ColorMode::detect();
 
@@ -57,7 +59,13 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
         loop {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    UiEvent::DaemonEvent { name, data } => state.apply_event(&name, &data),
+                    UiEvent::DaemonEvent { name, data } => {
+                        let is_track_change = name == "track_changed";
+                        state.apply_event(&name, &data);
+                        if is_track_change {
+                            refresh_lyrics(&mut state, &client);
+                        }
+                    }
                     UiEvent::Disconnected(msg) => {
                         state.connected = false;
                         state.status_message = Some(format!("Disconnected: {msg}"));
@@ -232,24 +240,132 @@ fn handle_key(state: &mut UiState, client: &SocketClient, key: KeyEvent) -> bool
             let _ = client.human_call("volume", json!({ "value": "-5" }));
         }
         KeyCode::Char('1') => state.tab = ActiveTab::Queue,
-        KeyCode::Char('2') => state.tab = ActiveTab::Lyrics,
+        KeyCode::Char('2') => {
+            state.tab = ActiveTab::Lyrics;
+            refresh_lyrics(state, client);
+        }
         KeyCode::Char('3') => state.tab = ActiveTab::Browse,
-        KeyCode::Char('4') => state.tab = ActiveTab::Library,
-        KeyCode::Char('5') => state.tab = ActiveTab::Activity,
-        KeyCode::Tab => state.tab = state.tab.next(),
-        KeyCode::BackTab => state.tab = state.tab.prev(),
+        KeyCode::Char('4') => {
+            state.tab = ActiveTab::Library;
+            refresh_library(state, client);
+        }
+        KeyCode::Char('5') => {
+            state.tab = ActiveTab::Activity;
+            refresh_activity(state, client);
+        }
+        KeyCode::Tab => {
+            state.tab = state.tab.next();
+            match state.tab {
+                ActiveTab::Lyrics => refresh_lyrics(state, client),
+                ActiveTab::Library => refresh_library(state, client),
+                ActiveTab::Activity => refresh_activity(state, client),
+                _ => {}
+            }
+        }
+        KeyCode::BackTab => {
+            state.tab = state.tab.prev();
+            match state.tab {
+                ActiveTab::Lyrics => refresh_lyrics(state, client),
+                ActiveTab::Library => refresh_library(state, client),
+                ActiveTab::Activity => refresh_activity(state, client),
+                _ => {}
+            }
+        }
         KeyCode::Char('/') => {
             state.tab = ActiveTab::Browse;
             state.browse_editing = true;
         }
-        KeyCode::Char('j') | KeyCode::Down => {
-            if state.queue_cursor + 1 < state.queue.len() {
-                state.queue_cursor += 1;
+        KeyCode::Enter => match state.tab {
+            ActiveTab::Queue => {
+                if let Some(item) = state.queue.get(state.queue_cursor) {
+                    let id = item.item_id;
+                    let _ = client.human_call("queue.jump", json!({ "item_id": id }));
+                    state.status_message = Some(format!("Playing: {}", item.track.title));
+                }
+            }
+            ActiveTab::Browse => {
+                if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
+                    if res.kind == "track" || res.kind == "song" {
+                        let _ = client.human_call("play", json!({ "input": res.id }));
+                        state.status_message = Some(format!("Playing: {}", res.title));
+                    } else if res.kind == "playlist" {
+                        state.status_message = Some(format!("Playlist: {}", res.title));
+                    }
+                }
+            }
+            ActiveTab::Library => {
+                if let Some(item) = state.library_items.get(state.library_cursor).cloned() {
+                    if item.section == "like" || item.section == "history" {
+                        let _ = client.human_call("play", json!({ "input": item.id }));
+                        state.status_message = Some(format!("Playing: {}", item.title));
+                    }
+                }
+            }
+            _ => {}
+        },
+        KeyCode::Char('a') if state.tab == ActiveTab::Browse => {
+            if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
+                if res.kind == "track" || res.kind == "song" {
+                    let _ =
+                        client.human_call("queue.add", json!({ "input": res.id, "next": true }));
+                    state.status_message = Some(format!("Queued next: {}", res.title));
+                }
             }
         }
-        KeyCode::Char('k') | KeyCode::Up => {
-            state.queue_cursor = state.queue_cursor.saturating_sub(1);
+        KeyCode::Char('J') => {
+            if state.tab == ActiveTab::Queue && state.queue_cursor + 1 < state.queue.len() {
+                let from = state.queue_cursor + 1;
+                let to = from + 1;
+                if client
+                    .human_call("queue.mv", json!({ "from": from, "to": to }))
+                    .is_ok()
+                {
+                    state.queue.swap(state.queue_cursor, state.queue_cursor + 1);
+                    state.queue_cursor += 1;
+                }
+            }
         }
+        KeyCode::Char('K') => {
+            if state.tab == ActiveTab::Queue && state.queue_cursor > 0 {
+                let from = state.queue_cursor + 1;
+                let to = from - 1;
+                if client
+                    .human_call("queue.mv", json!({ "from": from, "to": to }))
+                    .is_ok()
+                {
+                    state.queue.swap(state.queue_cursor, state.queue_cursor - 1);
+                    state.queue_cursor -= 1;
+                }
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => match state.tab {
+            ActiveTab::Browse => {
+                if state.browse_cursor + 1 < state.browse_results.len() {
+                    state.browse_cursor += 1;
+                }
+            }
+            ActiveTab::Library => {
+                if state.library_cursor + 1 < state.library_items.len() {
+                    state.library_cursor += 1;
+                }
+            }
+            _ => {
+                if state.queue_cursor + 1 < state.queue.len() {
+                    state.queue_cursor += 1;
+                }
+            }
+        },
+        KeyCode::Char('k') | KeyCode::Up => match state.tab {
+            ActiveTab::Browse => {
+                state.browse_cursor = state.browse_cursor.saturating_sub(1);
+            }
+            ActiveTab::Library => {
+                state.library_cursor = state.library_cursor.saturating_sub(1);
+            }
+            _ => {
+                state.queue_cursor = state.queue_cursor.saturating_sub(1);
+            }
+        },
         KeyCode::Char('d') => {
             if let Some(item) = state.queue.get(state.queue_cursor) {
                 let id = item.item_id;
@@ -317,6 +433,10 @@ fn run_palette_action(state: &mut UiState, client: &SocketClient, id: &str) {
             let arg = &s[6..];
             let _ = client.human_call("sleep", json!({ "value": arg }));
         }
+        "theme:native" => {
+            state.theme_kind = ThemeKind::Native;
+            state.status_message = Some("Theme: native".to_string());
+        }
         s if s.starts_with("theme:") => {
             if let Some(k) = ThemeKind::parse(&s[6..]) {
                 state.theme_kind = k;
@@ -324,5 +444,98 @@ fn run_palette_action(state: &mut UiState, client: &SocketClient, id: &str) {
             }
         }
         _ => {}
+    }
+}
+
+fn refresh_lyrics(state: &mut UiState, client: &SocketClient) {
+    if state.current.is_none() {
+        return;
+    }
+    if let Ok(v) = client.call("lyrics", json!({ "id": "current" })) {
+        if let Some(d) = v.get("data") {
+            if let Some(lrc) = d.get("synced_lrc").and_then(Value::as_str) {
+                state.synced_lyrics = state::parse_lrc(lrc);
+            }
+            if let Some(plain) = d.get("plain_text").and_then(Value::as_str) {
+                state.plain_lyrics = Some(plain.to_string());
+            }
+        }
+    }
+}
+
+fn refresh_proposals(state: &mut UiState, client: &SocketClient) {
+    if let Ok(v) = client.call("proposals.ls", json!({ "status": "pending", "limit": 20 })) {
+        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+            state.pending_proposals = arr
+                .iter()
+                .filter_map(|p| serde_json::from_value::<state::ProposalSummary>(p.clone()).ok())
+                .collect();
+        }
+    }
+}
+
+fn refresh_library(state: &mut UiState, client: &SocketClient) {
+    let mut entries = Vec::new();
+    if let Ok(v) = client.call("playlist.ls", json!({})) {
+        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+            for p in arr {
+                if let (Some(id), Some(name)) = (
+                    p.get("id").and_then(Value::as_i64),
+                    p.get("name").and_then(Value::as_str),
+                ) {
+                    let count = p.get("item_count").and_then(Value::as_i64).unwrap_or(0);
+                    entries.push(state::LibraryEntry {
+                        section: "playlist".to_string(),
+                        id: id.to_string(),
+                        title: name.to_string(),
+                        subtitle: format!("{count} tracks"),
+                    });
+                }
+            }
+        }
+    }
+    if let Ok(v) = client.call("yt.likes", json!({ "limit": 30 })) {
+        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+            for t in arr {
+                if let (Some(id), Some(title)) = (
+                    t.get("source_id").and_then(Value::as_str),
+                    t.get("title").and_then(Value::as_str),
+                ) {
+                    entries.push(state::LibraryEntry {
+                        section: "like".to_string(),
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        subtitle: t
+                            .get("artist")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            }
+        }
+    }
+    state.library_items = entries;
+}
+
+fn refresh_activity(state: &mut UiState, client: &SocketClient) {
+    if let Ok(v) = client.call("audit", json!({ "limit": 40 })) {
+        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+            state.audit_log = arr
+                .iter()
+                .filter_map(|a| {
+                    Some(state::AuditLine {
+                        id: a.get("id")?.as_i64()?,
+                        actor: a.get("actor")?.as_str()?.to_string(),
+                        action: a.get("action")?.as_str()?.to_string(),
+                        result: a
+                            .get("result")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok")
+                            .to_string(),
+                    })
+                })
+                .collect();
+        }
     }
 }

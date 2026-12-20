@@ -99,7 +99,7 @@ fn render_transmitter(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
         PlayState::Stopped => theme.fg_muted,
     };
     let lamp = play_state_lamp(state.state.as_str());
-    let title = format!(" 01 TRANSMITTER  {lamp} ");
+    let title = format!(" NOW PLAYING  {lamp} ");
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -249,7 +249,7 @@ fn render_tab_content(
 
 fn render_queue(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let block = Block::default()
-        .title(format!(" 02 RUNDOWN ({} tracks) ", state.queue.len()))
+        .title(format!(" QUEUE ({}) ", state.queue.len()))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
@@ -303,7 +303,7 @@ fn render_queue(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
 
 fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let block = Block::default()
-        .title(" 03 LYRICS ")
+        .title(" LYRICS ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
@@ -353,7 +353,7 @@ fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
 
 fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let block = Block::default()
-        .title(" 04 BROWSE (YT Music + Spotify URL Import) ")
+        .title(" BROWSE (YT Music / Spotify URL) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
@@ -399,7 +399,7 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
 
 fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let block = Block::default()
-        .title(" 05 LIBRARY (Local + Synced YT Mirror) ")
+        .title(" LIBRARY (Playlists / YT Mirror) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
@@ -430,7 +430,7 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
 
 fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     let block = Block::default()
-        .title(" 06 ACTIVITY (Audit Log · [u] Undo) ")
+        .title(" ACTIVITY (Audit · [u] Undo) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
@@ -448,7 +448,7 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
         .iter()
         .map(|a| {
             ListItem::new(format!(
-                "#{} [{}] {} → {}",
+                "#{} [{}] {} — {}",
                 a.id, a.actor, a.action, a.result
             ))
         })
@@ -460,7 +460,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
     let text = if let Some(msg) = &state.status_message {
         format!(" {msg}")
     } else {
-        " Space Play/Pause  n/p Skip  ←/→ Seek  +/- Vol  1-5 Tabs  / Search  : Palette  ? Help  q Detach"
+        " Space Play/Pause  Enter Play  n/p Skip  J/K Reorder  1-5 Tabs  / Search  : Palette  ? Help  q Detach"
             .to_string()
     };
     frame.render_widget(

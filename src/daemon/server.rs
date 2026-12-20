@@ -119,6 +119,40 @@ struct PendingNext {
     item_id: i64,
 }
 
+enum NowPlayingUpdate {
+    Metadata {
+        title: String,
+        artist: Option<String>,
+        album: Option<String>,
+        duration_secs: Option<u64>,
+        cover_url: Option<String>,
+    },
+    Playback {
+        playing: bool,
+        pos_secs: Option<f64>,
+    },
+}
+
+#[cfg(target_os = "macos")]
+fn pump_macos_runloop(seconds: f64) {
+    extern "C" {
+        static kCFRunLoopDefaultMode: *const std::ffi::c_void;
+        fn CFRunLoopRunInMode(
+            mode: *const std::ffi::c_void,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
+    }
+    unsafe {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pump_macos_runloop(seconds: f64) {
+    std::thread::sleep(Duration::from_secs_f64(seconds.max(0.01)));
+}
+
 struct Reducer {
     db: Db,
     app: AppState,
@@ -134,7 +168,7 @@ struct Reducer {
     yt: crate::ytmusic::InnerTubeClient,
     active_radio_seed: Option<String>,
     active_mood: Option<String>,
-    now_playing: crate::media::NowPlayingBridge,
+    np_tx: Sender<NowPlayingUpdate>,
 }
 
 impl Reducer {
@@ -280,14 +314,17 @@ impl Reducer {
         self.app.position_secs = pos;
         self.pending_next = None;
         self.prefetched_for = None;
-        self.now_playing.update_metadata(
-            &item.track.title,
-            item.track.artist.as_deref(),
-            item.track.album.as_deref(),
-            item.track.duration_secs.map(|d| d.max(0) as u64),
-            item.track.artwork_url.as_deref(),
-        );
-        self.now_playing.update_playback(true, Some(pos));
+        let _ = self.np_tx.send(NowPlayingUpdate::Metadata {
+            title: item.track.title.clone(),
+            artist: item.track.artist.clone(),
+            album: item.track.album.clone(),
+            duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
+            cover_url: item.track.artwork_url.clone(),
+        });
+        let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+            playing: true,
+            pos_secs: Some(pos),
+        });
         self.start_history();
         self.persist();
         self.emit(
@@ -482,6 +519,17 @@ impl Reducer {
                 self.persist();
                 if let Some(item) = self.app.current_item() {
                     let item = item.clone();
+                    let _ = self.np_tx.send(NowPlayingUpdate::Metadata {
+                        title: item.track.title.clone(),
+                        artist: item.track.artist.clone(),
+                        album: item.track.album.clone(),
+                        duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
+                        cover_url: item.track.artwork_url.clone(),
+                    });
+                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                        playing: true,
+                        pos_secs: Some(0.0),
+                    });
                     self.emit(
                         "track_changed",
                         json!({
@@ -544,6 +592,10 @@ impl Reducer {
         } else {
             PlayState::Stopped
         };
+        let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+            playing: false,
+            pos_secs: Some(self.app.position_secs),
+        });
         self.persist();
         self.emit_state();
         ok(self.status_data())
@@ -566,6 +618,10 @@ impl Reducer {
             match self.backend.resume() {
                 Ok(()) => {
                     self.app.state = PlayState::Playing;
+                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                        playing: true,
+                        pos_secs: Some(self.app.position_secs),
+                    });
                     self.persist();
                     self.emit_state();
                     ok(self.status_data())
@@ -678,9 +734,42 @@ impl Reducer {
                 self.backend.stop();
                 self.app.state = PlayState::Stopped;
                 self.app.position_secs = 0.0;
+                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                    playing: false,
+                    pos_secs: Some(0.0),
+                });
                 self.persist();
                 self.emit_state();
                 ok(self.status_data())
+            }
+            "queue.jump" => {
+                let sel = params
+                    .get("item_id")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| params.get("index").and_then(|v| v.as_i64()));
+                let idx = sel.and_then(|id| {
+                    self.app
+                        .queue
+                        .iter()
+                        .position(|q| q.item_id == id)
+                        .or_else(|| {
+                            if id >= 1 && (id as usize) <= self.app.queue.len() {
+                                Some((id - 1) as usize)
+                            } else {
+                                None
+                            }
+                        })
+                });
+                match idx {
+                    Some(i) => {
+                        self.finish_history(0.0, true);
+                        match self.start_chain_from(i, 0.0) {
+                            Ok(()) => ok(self.status_data()),
+                            Err(f) => f.to_envelope(),
+                        }
+                    }
+                    None => err("not_found", "queue item not found", false),
+                }
             }
             "next" => {
                 let seed = now_millis() ^ 0x5eed_u64;
@@ -1233,16 +1322,30 @@ impl Reducer {
                             if replace {
                                 self.app.clear(false);
                             }
-                            let added = tracks.len();
+                            let cur_vid =
+                                self.app.current_item().map(|q| q.track.source_id.clone());
+                            let mut added = 0usize;
                             for t in tracks {
+                                // Never duplicate the currently playing seed right behind itself.
+                                if cur_vid.as_deref() == Some(t.source_id.as_str()) {
+                                    continue;
+                                }
                                 let _ = self.db.upsert_track(&t);
                                 let mut item = self.app.add_item(t, "radio", false);
                                 item.origin_detail = Some(format!("seed:{seed_id}"));
+                                added += 1;
                             }
                             self.active_radio_seed = Some(seed_id.clone());
                             self.audit("radio", &format!("seed={seed_id} count={added}"));
                             self.persist();
-                            self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                            let items_json: Vec<Value> = self
+                                .app
+                                .queue
+                                .iter()
+                                .take(200)
+                                .map(Self::item_json)
+                                .collect();
+                            self.emit("queue_updated", json!({"items": items_json}));
                             ok(
                                 json!({"seed": seed_id, "added": added, "queue_len": self.app.queue.len()}),
                             )
@@ -1954,7 +2057,10 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
         })
         .and_then(|p| crate::ytmusic::auth::CookieAuth::from_file(&p));
     let yt = crate::ytmusic::InnerTubeClient::new(cookie_auth);
-    let now_playing = crate::media::NowPlayingBridge::new();
+    // Keep NowPlayingBridge on the main thread so macOS MPRemoteCommandCenter
+    // (F8 / Play-Pause / Next / Prev / AirPods) receives CFRunLoop callbacks!
+    let mut now_playing = crate::media::NowPlayingBridge::new();
+    let (np_tx, np_rx) = channel::<NowPlayingUpdate>();
 
     // Opt-in localhost-only HTTP/1.1 API (off by default unless DECK_HTTP_PORT is set).
     let http_srv = std::env::var("DECK_HTTP_PORT")
@@ -2007,7 +2113,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             yt,
             active_radio_seed: None,
             active_mood: None,
-            now_playing,
+            np_tx,
         };
         loop {
             match req_rx.recv_timeout(Duration::from_millis(200)) {
@@ -2044,31 +2150,83 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
         reducer.persist();
     });
 
-    // Accept loop (main thread).
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
+    // Accept loop runs on a background thread so the main thread stays free to
+    // pump the macOS CFRunLoop for MPRemoteCommandCenter (F8 / media keys).
+    let accept_tx = req_tx.clone();
+    let accept_hub = hub.clone();
+    let accept_sd = shutdown.clone();
+    let accept_act = activity.clone();
+    let accept_handle = std::thread::spawn(move || loop {
+        if accept_sd.load(Ordering::Relaxed) {
             break;
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let tx = req_tx.clone();
-                let h = hub.clone();
-                let sd = shutdown.clone();
-                let act = activity.clone();
+                let tx = accept_tx.clone();
+                let h = accept_hub.clone();
+                let sd = accept_sd.clone();
+                let act = accept_act.clone();
                 std::thread::spawn(move || handle_conn(stream, tx, h, sd, act));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(40));
             }
             Err(_) => {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(40));
             }
         }
+    });
+
+    // Main thread: pump macOS CFRunLoop + bridge Now Playing & media keys.
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        while let Ok(upd) = np_rx.try_recv() {
+            match upd {
+                NowPlayingUpdate::Metadata {
+                    title,
+                    artist,
+                    album,
+                    duration_secs,
+                    cover_url,
+                } => {
+                    now_playing.update_metadata(
+                        &title,
+                        artist.as_deref(),
+                        album.as_deref(),
+                        duration_secs,
+                        cover_url.as_deref(),
+                    );
+                }
+                NowPlayingUpdate::Playback { playing, pos_secs } => {
+                    now_playing.update_playback(playing, pos_secs);
+                }
+            }
+        }
+        while let Some(ev) = now_playing.try_recv() {
+            let method = match ev {
+                crate::media::MediaKeyEvent::Play => "resume",
+                crate::media::MediaKeyEvent::Pause => "pause",
+                crate::media::MediaKeyEvent::Toggle => "toggle",
+                crate::media::MediaKeyEvent::Next => "next",
+                crate::media::MediaKeyEvent::Previous => "prev",
+                crate::media::MediaKeyEvent::Stop => "stop",
+            };
+            let (reply_tx, _reply_rx) = channel();
+            let _ = req_tx.send(Msg::Request {
+                method: method.to_string(),
+                params: json!({ "actor": "human" }),
+                reply: reply_tx,
+            });
+        }
+        pump_macos_runloop(0.05);
     }
 
     hub.closed.store(true, Ordering::Relaxed);
     drop(http_srv);
     drop(req_tx);
+    let _ = accept_handle.join();
     let _ = reducer_handle.join();
     let _ = std::fs::remove_file(paths.socket_path());
     crate::config::append_log(&paths, "deckd stopped");
