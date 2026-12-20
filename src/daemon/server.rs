@@ -161,6 +161,18 @@ struct PrefetchDone {
     duration: Option<f64>,
 }
 
+struct PendingLoad {
+    gen: u64,
+    item: QueueItem,
+    pos: f64,
+    max_attempts: usize,
+    attempts: usize,
+    rx: std::sync::mpsc::Receiver<Result<String, Fail>>,
+    reply: Option<Sender<Value>>,
+    /// If true, resolve failure advances to next candidate automatically.
+    chain_skip: bool,
+}
+
 struct Reducer {
     db: Db,
     app: AppState,
@@ -172,6 +184,8 @@ struct Reducer {
     pending_next: Option<PendingNext>,
     prefetched_for: Option<i64>,
     prefetch_rx: Option<std::sync::mpsc::Receiver<Option<PrefetchDone>>>,
+    pending_load: Option<PendingLoad>,
+    load_gen: u64,
     last_progress: Instant,
     proposal_counter: u64,
     yt: crate::ytmusic::InnerTubeClient,
@@ -319,23 +333,22 @@ impl Reducer {
         }
     }
 
-    /// One load+play attempt for queue index `idx` at `pos`.
-    fn start_item_at(&mut self, idx: usize, pos: f64) -> Result<(), Fail> {
-        let item = match self.app.queue.get(idx) {
-            Some(i) => i.clone(),
-            None => {
-                return Err(Fail::new(
-                    "not_found",
-                    "queue index out of range".to_string(),
-                    false,
-                ))
+    /// Cancel any in-flight background resolve (e.g., user hit pause/stop/skip).
+    fn cancel_pending_load(&mut self, reason: &str) {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        if let Some(mut pl) = self.pending_load.take() {
+            if let Some(tx) = pl.reply.take() {
+                let _ = tx.send(err("cancelled", reason, false));
             }
-        };
-        self.app.set_current(Some(item.item_id), pos);
-        let source = self.resolve_source(&item)?;
+        }
+    }
+
+    /// Finish loading a resolved stream URL on the reducer thread (fast: spawns decoder).
+    fn finish_load_item(&mut self, item: &QueueItem, source: &str, pos: f64) -> Result<(), Fail> {
         let duration = item.track.duration_secs.map(|d| d as f64);
+        self.app.set_current(Some(item.item_id), pos);
         self.backend
-            .load(&source, pos, duration)
+            .load(source, pos, duration)
             .map_err(Fail::from_backend)?;
         self.backend.play().map_err(Fail::from_backend)?;
         self.app.state = PlayState::Playing;
@@ -365,6 +378,196 @@ impl Reducer {
         );
         self.emit_state();
         Ok(())
+    }
+
+    /// Begin loading queue index `idx` at `pos` WITHOUT blocking the reducer on `yt-dlp`.
+    /// If already local or cached, finishes synchronously and answers `reply` immediately.
+    fn begin_load_at(
+        &mut self,
+        idx: usize,
+        pos: f64,
+        attempts: usize,
+        max_attempts: usize,
+        reply: Option<Sender<Value>>,
+        chain_skip: bool,
+    ) {
+        let item = match self.app.queue.get(idx) {
+            Some(i) => i.clone(),
+            None => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(err("not_found", "queue index out of range", false));
+                }
+                return;
+            }
+        };
+        // Fast path: local file or RAM-cached URL finishes synchronously (<5 ms).
+        let fast_source = if item.track.is_local() {
+            let path = item.track.source_url.clone();
+            if std::path::Path::new(&path).is_file() {
+                Some(Ok(path))
+            } else {
+                Some(Err(Fail::new(
+                    "not_found",
+                    format!("local file not found: {path}"),
+                    false,
+                )))
+            }
+        } else {
+            self.yt
+                .resolve_stream_fast(&item.track.source_id)
+                .map(|(u, _)| Ok(u))
+        };
+
+        if let Some(res) = fast_source {
+            match res.and_then(|src| self.finish_load_item(&item, &src, pos)) {
+                Ok(()) => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(ok(self.status_data()));
+                    }
+                }
+                Err(f) => {
+                    self.handle_load_failure(item, f, attempts, max_attempts, reply, chain_skip)
+                }
+            }
+            return;
+        }
+
+        // Cold path: resolve via yt-dlp on a background thread so pause/vol/seek/status/F8 stay instant!
+        self.cancel_pending_load("superseded by newer track request");
+        self.app.set_current(Some(item.item_id), pos);
+        let gen = self.load_gen;
+        let canonical = item.track.source_url.clone();
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("deck-resolve".to_string())
+            .spawn(move || {
+                let res = resolve_stream_url(&canonical).map_err(Fail::from_resolve);
+                let _ = tx.send(res);
+            })
+            .ok();
+        self.pending_load = Some(PendingLoad {
+            gen,
+            item,
+            pos,
+            max_attempts,
+            attempts,
+            rx,
+            reply,
+            chain_skip,
+        });
+    }
+
+    fn handle_load_failure(
+        &mut self,
+        item: QueueItem,
+        f: Fail,
+        attempts: usize,
+        max_attempts: usize,
+        reply: Option<Sender<Value>>,
+        chain_skip: bool,
+    ) {
+        self.app.set_current(Some(item.item_id), 0.0);
+        self.emit(
+            "error",
+            json!({
+                "code": f.code,
+                "message": f.message,
+                "retryable": f.retryable,
+                "item_id": item.item_id,
+            }),
+        );
+        if !chain_skip || f.code == "missing_binary" || attempts >= max_attempts {
+            self.app.state = PlayState::Paused;
+            self.persist();
+            self.emit_state();
+            if let Some(tx) = reply {
+                let _ = tx.send(f.to_envelope());
+            }
+            return;
+        }
+        match self.app.candidate_after_error() {
+            Some(next) => {
+                self.begin_load_at(next, 0.0, attempts + 1, max_attempts, reply, true);
+            }
+            None => {
+                self.app.state = PlayState::Stopped;
+                self.app.position_secs = 0.0;
+                self.persist();
+                self.emit_state();
+                if let Some(tx) = reply {
+                    let _ = tx.send(f.to_envelope());
+                }
+            }
+        }
+    }
+
+    fn poll_pending_load(&mut self) {
+        let Some(pl) = self.pending_load.as_ref() else {
+            return;
+        };
+        let res = match pl.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(Fail::new(
+                "resolve_failed",
+                "resolver thread exited unexpectedly".to_string(),
+                true,
+            )),
+        };
+        let pl = self.pending_load.take().unwrap();
+        if pl.gen != self.load_gen {
+            if let Some(tx) = pl.reply {
+                let _ = tx.send(err("cancelled", "superseded by newer request", false));
+            }
+            return;
+        }
+        match res {
+            Ok(source) => {
+                if !pl.item.track.is_local() {
+                    self.yt
+                        .cache_stream_url(&pl.item.track.source_id, source.clone());
+                }
+                match self.finish_load_item(&pl.item, &source, pl.pos) {
+                    Ok(()) => {
+                        if let Some(tx) = pl.reply {
+                            let _ = tx.send(ok(self.status_data()));
+                        }
+                    }
+                    Err(f) => self.handle_load_failure(
+                        pl.item,
+                        f,
+                        pl.attempts,
+                        pl.max_attempts,
+                        pl.reply,
+                        pl.chain_skip,
+                    ),
+                }
+            }
+            Err(f) => self.handle_load_failure(
+                pl.item,
+                f,
+                pl.attempts,
+                pl.max_attempts,
+                pl.reply,
+                pl.chain_skip,
+            ),
+        }
+    }
+
+    /// One load+play attempt for queue index `idx` at `pos`.
+    fn start_item_at(&mut self, idx: usize, pos: f64) -> Result<(), Fail> {
+        let item = match self.app.queue.get(idx) {
+            Some(i) => i.clone(),
+            None => {
+                return Err(Fail::new(
+                    "not_found",
+                    "queue index out of range".to_string(),
+                    false,
+                ))
+            }
+        };
+        let source = self.resolve_source(&item)?;
+        self.finish_load_item(&item, &source, pos)
     }
 
     /// Start at `idx`, skipping cleanly past broken tracks (bounded).
@@ -407,12 +610,8 @@ impl Reducer {
         self.finish_history(1.0, false);
         match self.app.advance_after_eof() {
             Some(idx) => {
-                if let Err(f) = self.start_chain_from(idx, 0.0) {
-                    self.emit(
-                        "error",
-                        json!({"code": f.code, "message": f.message, "retryable": f.retryable}),
-                    );
-                }
+                let max = self.app.queue.len().max(1);
+                self.begin_load_at(idx, 0.0, 0, max, None, true);
             }
             None => {
                 self.backend.stop();
@@ -589,6 +788,9 @@ impl Reducer {
 
     /// Returns true when the daemon should shut down (idle timeout).
     fn tick(&mut self) -> bool {
+        // Harvest any completed non-blocking track resolve first.
+        self.poll_pending_load();
+
         let now = now_unix();
         if self.app.state == PlayState::Playing && self.app.sleep_expired(now) {
             self.app.sleep_until = None;
@@ -666,6 +868,9 @@ impl Reducer {
         }
 
         // Not playing: idle auto-exit when nobody is attached.
+        if self.pending_load.is_some() {
+            return false;
+        }
         if self.hub.subscriber_count() == 0 {
             let last = self.last_activity_ms.load(Ordering::Relaxed);
             if last > 0
@@ -683,6 +888,7 @@ impl Reducer {
     }
 
     fn do_pause(&mut self) -> Value {
+        self.cancel_pending_load("paused");
         if self.app.state == PlayState::Playing {
             self.app.position_secs = self.backend.position_secs();
             self.backend.pause();
@@ -737,8 +943,14 @@ impl Reducer {
         }
     }
 
-    fn handle(&mut self, method: &str, params: &Value) -> (Value, bool) {
+    fn handle(
+        &mut self,
+        method: &str,
+        params: &Value,
+        reply: Sender<Value>,
+    ) -> (Option<Value>, bool) {
         let mut shutdown_after = false;
+        let _ = &reply;
         let actor = params
             .get("actor")
             .and_then(|v| v.as_str())
@@ -805,15 +1017,15 @@ impl Reducer {
                         Ok(track) => {
                             let _ = self.db.upsert_track(&track);
                             self.finish_history(0.0, true);
-                            let item = self.app.add_item(track, "agent", false);
+                            let _item = self.app.add_item(track, "agent", false);
                             self.audit("play", &format!("input={}", crate::redact::redact(inp)));
-                            match self.start_chain_from(self.app.queue.len() - 1, 0.0) {
-                                Ok(()) => {
-                                    let _ = item;
-                                    ok(self.status_data())
-                                }
-                                Err(f) => f.to_envelope(),
-                            }
+                            self.persist();
+                            self.emit_queue_updated();
+                            let idx = self.app.queue.len() - 1;
+                            let max = self.app.queue.len().max(1);
+                            self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
+                            self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                            return (None, false);
                         }
                         Err(f) => f.to_envelope(),
                     },
@@ -829,6 +1041,7 @@ impl Reducer {
                 }
             }
             "stop" => {
+                self.cancel_pending_load("stopped");
                 let ratio = completion_ratio(self.app.position_secs, self.app.current_duration());
                 self.finish_history(ratio, ratio < 0.95);
                 self.backend.stop();
@@ -863,10 +1076,10 @@ impl Reducer {
                 match idx {
                     Some(i) => {
                         self.finish_history(0.0, true);
-                        match self.start_chain_from(i, 0.0) {
-                            Ok(()) => ok(self.status_data()),
-                            Err(f) => f.to_envelope(),
-                        }
+                        let max = self.app.queue.len().max(1);
+                        self.begin_load_at(i, 0.0, 0, max, Some(reply), true);
+                        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                        return (None, false);
                     }
                     None => err("not_found", "queue item not found", false),
                 }
@@ -876,10 +1089,10 @@ impl Reducer {
                 match self.app.next_index(seed) {
                     Some(idx) => {
                         self.finish_history(0.0, true);
-                        match self.start_chain_from(idx, 0.0) {
-                            Ok(()) => ok(self.status_data()),
-                            Err(f) => f.to_envelope(),
-                        }
+                        let max = self.app.queue.len().max(1);
+                        self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
+                        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                        return (None, false);
                     }
                     None => {
                         ok(json!({"state": self.app.state.as_str(), "message": "end of queue"}))
@@ -893,10 +1106,10 @@ impl Reducer {
                     match self.app.prev_index() {
                         Some(idx) => {
                             self.finish_history(0.0, true);
-                            match self.start_chain_from(idx, 0.0) {
-                                Ok(()) => ok(self.status_data()),
-                                Err(f) => f.to_envelope(),
-                            }
+                            let max = self.app.queue.len().max(1);
+                            self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
+                            self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                            return (None, false);
                         }
                         None => self.do_seek_abs(0.0),
                     }
@@ -919,7 +1132,11 @@ impl Reducer {
                     v
                 } else {
                     return (
-                        err("invalid_argument", "volume requires value or delta", false),
+                        Some(err(
+                            "invalid_argument",
+                            "volume requires value or delta",
+                            false,
+                        )),
                         false,
                     );
                 };
@@ -1074,14 +1291,26 @@ impl Reducer {
                             Some(id) => {
                                 let was_current = self.app.current_item_id == Some(id);
                                 if was_current {
+                                    self.cancel_pending_load("current track removed");
                                     self.finish_history(0.0, true);
                                     self.backend.stop();
                                 }
                                 match self.app.remove_by_item_id(id) {
                                     Some(_) => {
+                                        if was_current {
+                                            self.app.state = PlayState::Stopped;
+                                            self.app.position_secs = 0.0;
+                                            let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                                                playing: false,
+                                                pos_secs: Some(0.0),
+                                            });
+                                        }
                                         self.audit("queue_rm", &id.to_string());
                                         self.persist();
                                         self.emit_queue_updated();
+                                        if was_current {
+                                            self.emit_state();
+                                        }
                                         ok(json!({"removed_item_id": id}))
                                     }
                                     None => err("not_found", "queue item not found", false),
@@ -1120,8 +1349,13 @@ impl Reducer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !played {
+                    self.cancel_pending_load("queue cleared");
                     self.finish_history(0.0, true);
                     self.backend.stop();
+                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                        playing: false,
+                        pos_secs: Some(0.0),
+                    });
                 } else if let Some(idx) = self.app.current_index() {
                     let _ = idx;
                 }
@@ -1167,7 +1401,9 @@ impl Reducer {
                         Ok(Some(p)) => p.id,
                         _ => match self.db.create_playlist(name, "local") {
                             Ok(id) => id,
-                            Err(e) => return (err("runtime_error", &e.to_string(), true), false),
+                            Err(e) => {
+                                return (Some(err("runtime_error", &e.to_string(), true)), false)
+                            }
                         },
                     };
                     let tracks: Vec<Track> =
@@ -1417,7 +1653,14 @@ impl Reducer {
                     Some(seed_id) => match self.yt.radio(&seed_id, count) {
                         Ok(tracks) => {
                             if replace {
+                                self.cancel_pending_load("queue replaced by radio");
+                                self.finish_history(0.0, true);
+                                self.backend.stop();
                                 self.app.clear(false);
+                                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                                    playing: false,
+                                    pos_secs: Some(0.0),
+                                });
                             }
                             let cur_vid =
                                 self.app.current_item().map(|q| q.track.source_id.clone());
@@ -1428,21 +1671,19 @@ impl Reducer {
                                     continue;
                                 }
                                 let _ = self.db.upsert_track(&t);
-                                let mut item = self.app.add_item(t, "radio", false);
-                                item.origin_detail = Some(format!("seed:{seed_id}"));
+                                self.app.add_item(t, "radio", false);
+                                if let Some(last) = self.app.queue.last_mut() {
+                                    last.origin_detail = Some(format!("seed:{seed_id}"));
+                                }
                                 added += 1;
                             }
                             self.active_radio_seed = Some(seed_id.clone());
                             self.audit("radio", &format!("seed={seed_id} count={added}"));
                             self.persist();
-                            let items_json: Vec<Value> = self
-                                .app
-                                .queue
-                                .iter()
-                                .take(200)
-                                .map(Self::item_json)
-                                .collect();
-                            self.emit("queue_updated", json!({"items": items_json}));
+                            self.emit_queue_updated();
+                            if replace {
+                                self.emit_state();
+                            }
                             ok(
                                 json!({"seed": seed_id, "added": added, "queue_len": self.app.queue.len()}),
                             )
@@ -1516,9 +1757,9 @@ impl Reducer {
                             crate::ytmusic::sync::read_cached_lyrics(self.db.conn(), &tid)
                         {
                             return (
-                                ok(
+                                Some(ok(
                                     json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
-                                ),
+                                )),
                                 false,
                             );
                         }
@@ -1747,11 +1988,11 @@ impl Reducer {
                             }
                             other => {
                                 return (
-                                    err(
+                                    Some(err(
                                         "invalid_argument",
                                         &format!("unknown proposal action: {other}"),
                                         false,
-                                    ),
+                                    )),
                                     false,
                                 )
                             }
@@ -1869,7 +2110,7 @@ impl Reducer {
         };
         // Touch activity on every handled request.
         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-        (resp, shutdown_after)
+        (Some(resp), shutdown_after)
     }
 
     fn do_seek_abs(&mut self, target: f64) -> Value {
@@ -2206,6 +2447,8 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             pending_next: None,
             prefetched_for: None,
             prefetch_rx: None,
+            pending_load: None,
+            load_gen: 0,
             last_progress: Instant::now(),
             proposal_counter: 0,
             yt,
@@ -2214,14 +2457,21 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             np_tx,
         };
         loop {
-            match req_rx.recv_timeout(Duration::from_millis(200)) {
+            let wait_ms = if reducer.pending_load.is_some() {
+                25
+            } else {
+                200
+            };
+            match req_rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(Msg::Request {
                     method,
                     params,
                     reply,
                 }) => {
-                    let (resp, shutdown_after) = reducer.handle(&method, &params);
-                    let _ = reply.send(resp);
+                    let (resp, shutdown_after) = reducer.handle(&method, &params, reply.clone());
+                    if let Some(r) = resp {
+                        let _ = reply.send(r);
+                    }
                     if shutdown_after {
                         reducer_shutdown.store(true, Ordering::Relaxed);
                         break;

@@ -332,15 +332,17 @@ impl UiState {
         if let Some(rss) = data.get("rss_kb").and_then(Value::as_u64) {
             self.rss_kb = Some(rss);
         }
-        if let Some(mood) = data.get("active_mood").and_then(Value::as_str) {
-            self.active_mood = Some(mood.to_string());
+        if let Some(mood) = data.get("active_mood") {
+            self.active_mood = mood.as_str().map(|s| s.to_string());
         }
-        if let Some(seed) = data.get("active_radio_seed").and_then(Value::as_str) {
-            self.active_radio_seed = Some(seed.to_string());
+        if let Some(seed) = data.get("active_radio_seed") {
+            self.active_radio_seed = seed.as_str().map(|s| s.to_string());
         }
         if let Some(cur) = data.get("current") {
             if cur.is_null() {
                 self.current = None;
+                self.duration_secs = None;
+                self.position_secs = 0.0;
             } else if let Ok(item) = serde_json::from_value::<QueueItem>(cur.clone()) {
                 self.duration_secs = self
                     .duration_secs
@@ -386,6 +388,9 @@ impl UiState {
                 self.plain_lyrics = None;
             }
             "queue_updated" => {
+                if let Some(sh) = data.get("shuffle").and_then(Value::as_bool) {
+                    self.shuffle = sh;
+                }
                 if let Some(arr) = data.get("items").and_then(Value::as_array) {
                     let parsed: Vec<QueueItem> = arr
                         .iter()

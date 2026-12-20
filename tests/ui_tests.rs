@@ -163,4 +163,31 @@ fn ui_action_params_match_daemon_contract() {
     let (m, p) = build_action_params("sleep:off").unwrap();
     assert_eq!(m, "sleep");
     assert!(p["minutes"].is_null());
+    let (m, p) = build_action_params("normalize:on").unwrap();
+    assert_eq!(m, "normalize");
+    assert_eq!(p["value"], "on");
+    let (m, p) = build_action_params("normalize:off").unwrap();
+    assert_eq!(m, "normalize");
+    assert_eq!(p["value"], "off");
+}
+
+#[test]
+fn apply_status_clears_stale_fields_and_queue_syncs_shuffle() {
+    let mut s = sample_state();
+    s.active_radio_seed = Some("seed1".into());
+    s.apply_status(&json!({
+        "state": "stopped",
+        "current": null,
+        "active_mood": null,
+        "active_radio_seed": null,
+    }));
+    assert!(s.current.is_none());
+    assert!(s.duration_secs.is_none());
+    assert_eq!(s.position_secs, 0.0);
+    assert!(s.active_mood.is_none());
+    assert!(s.active_radio_seed.is_none());
+
+    s.apply_event("queue_updated", &json!({ "shuffle": true, "items": [] }));
+    assert!(s.shuffle);
+    assert!(s.queue.is_empty());
 }

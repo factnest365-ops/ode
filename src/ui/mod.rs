@@ -46,6 +46,8 @@ pub fn build_action_params(action: &str) -> Option<(&'static str, Value)> {
         "seek:fwd" => Some(("seek", json!({ "delta": 10.0 }))),
         "vol:up" => Some(("volume", json!({ "delta": 5 }))),
         "vol:down" => Some(("volume", json!({ "delta": -5 }))),
+        "normalize:on" => Some(("normalize", json!({ "value": "on" }))),
+        "normalize:off" => Some(("normalize", json!({ "value": "off" }))),
         "shuffle:toggle" => Some(("queue_shuffle", json!({ "mode": "toggle" }))),
         "clear:played" => Some(("queue_clear", json!({ "played": true }))),
         "sleep:30" => Some(("sleep", json!({ "minutes": 30 }))),
@@ -76,6 +78,67 @@ fn spawn_human_action(
     });
 }
 
+fn spawn_library_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    let p = paths.clone();
+    let tx = action_tx.clone();
+    std::thread::spawn(move || {
+        let client = SocketClient::new(p);
+        let playlists = client.call("playlist.ls", json!({}));
+        let likes = client.call("yt.likes", json!({ "limit": 30 }));
+        let mut items = Vec::new();
+        if let Ok(v) = playlists {
+            if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+                for pl in arr {
+                    if let (Some(id), Some(name)) = (
+                        pl.get("id").and_then(Value::as_i64),
+                        pl.get("name").and_then(Value::as_str),
+                    ) {
+                        let count = pl.get("item_count").and_then(Value::as_i64).unwrap_or(0);
+                        items.push(json!({
+                            "section": "playlist",
+                            "id": id.to_string(),
+                            "title": name,
+                            "subtitle": format!("{count} tracks"),
+                        }));
+                    }
+                }
+            }
+        }
+        if let Ok(v) = likes {
+            if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
+                for t in arr {
+                    if let (Some(id), Some(title)) = (
+                        t.get("source_id").and_then(Value::as_str),
+                        t.get("title").and_then(Value::as_str),
+                    ) {
+                        items.push(json!({
+                            "section": "like",
+                            "id": id,
+                            "title": title,
+                            "subtitle": t.get("artist").and_then(Value::as_str).unwrap_or(""),
+                        }));
+                    }
+                }
+            }
+        }
+        let _ = tx.send(ActionOutcome {
+            method: "__library".to_string(),
+            resp: Ok(json!({ "ok": true, "data": { "items": items } })),
+        });
+    });
+}
+
+fn spawn_lyrics_refresh(state: &UiState, paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    if state.current.is_none() {
+        return;
+    }
+    spawn_human_action(paths, action_tx, "lyrics", json!({ "id": "current" }));
+}
+
+fn spawn_activity_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    spawn_human_action(paths, action_tx, "audit", json!({ "limit": 40 }));
+}
+
 /// Attach the interactive TUI to the running daemon over Unix socket.
 pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let client = SocketClient::new(paths.clone());
@@ -97,9 +160,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
         }
     }
     refresh_proposals(&mut state, &client);
-    refresh_lyrics(&mut state, &client);
     let rx = client.subscribe_events();
     let (action_tx, action_rx) = channel::<ActionOutcome>();
+    spawn_lyrics_refresh(&state, paths, &action_tx);
     let mode = ColorMode::detect();
     let use_kitty_art = kitty_art::supports_kitty_graphics();
     let cache_dir = paths.cache_dir.clone();
@@ -120,7 +183,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         let is_track_change = name == "track_changed";
                         state.apply_event(&name, &data);
                         if is_track_change {
-                            refresh_lyrics(&mut state, &client);
+                            spawn_lyrics_refresh(&state, paths, &action_tx);
                         }
                     }
                     UiEvent::Disconnected(msg) => {
@@ -129,7 +192,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                     }
                 }
             }
-            // Surface real daemon errors instead of swallowing them silently!
+            // Handle all background RPC outcomes without blocking the UI thread
+            // and without silently swallowing daemon errors.
             while let Ok(outcome) = action_rx.try_recv() {
                 match outcome.resp {
                     Ok(v) => {
@@ -140,19 +204,99 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                 .unwrap_or("request rejected");
                             state.status_message = Some(format!("ERR ({}): {msg}", outcome.method));
                         } else if let Some(d) = v.get("data") {
-                            if matches!(
-                                outcome.method.as_str(),
-                                "status"
-                                    | "toggle"
-                                    | "pause"
-                                    | "resume"
-                                    | "stop"
-                                    | "next"
-                                    | "prev"
-                                    | "play"
-                                    | "queue.jump"
-                            ) {
-                                state.apply_status(d);
+                            match outcome.method.as_str() {
+                                "status" | "toggle" | "pause" | "resume" | "stop" | "next"
+                                | "prev" | "play" | "queue.jump" => {
+                                    state.apply_status(d);
+                                }
+                                "lyrics" => {
+                                    if let Some(lrc) = d.get("synced_lrc").and_then(Value::as_str) {
+                                        state.synced_lyrics = state::parse_lrc(lrc);
+                                    }
+                                    if let Some(plain) = d.get("plain_text").and_then(Value::as_str)
+                                    {
+                                        state.plain_lyrics = Some(plain.to_string());
+                                    }
+                                }
+                                "search" => {
+                                    if let Some(arr) = d.get("items").and_then(Value::as_array) {
+                                        state.browse_results = arr
+                                            .iter()
+                                            .filter_map(|it| {
+                                                Some(state::BrowseResult {
+                                                    kind: it.get("kind")?.as_str()?.to_string(),
+                                                    id: it
+                                                        .get("source_id")
+                                                        .or_else(|| it.get("browse_id"))?
+                                                        .as_str()?
+                                                        .to_string(),
+                                                    title: it.get("title")?.as_str()?.to_string(),
+                                                    subtitle: it
+                                                        .get("artist")
+                                                        .or_else(|| it.get("subtitle"))
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("")
+                                                        .to_string(),
+                                                })
+                                            })
+                                            .collect();
+                                        state.browse_cursor = 0;
+                                        state.status_message = Some(format!(
+                                            "Found {} results",
+                                            state.browse_results.len()
+                                        ));
+                                    }
+                                }
+                                "import_spotify" => {
+                                    let matched = d
+                                        .get("matched")
+                                        .and_then(Value::as_array)
+                                        .map(|a| a.len())
+                                        .unwrap_or(0);
+                                    let title = d
+                                        .get("playlist_title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Spotify playlist");
+                                    state.status_message =
+                                        Some(format!("Imported {title} ({matched} matched)"));
+                                }
+                                "__library" => {
+                                    if let Some(arr) = d.get("items").and_then(Value::as_array) {
+                                        state.library_items = arr
+                                            .iter()
+                                            .filter_map(|it| {
+                                                serde_json::from_value::<state::LibraryEntry>(
+                                                    it.clone(),
+                                                )
+                                                .ok()
+                                            })
+                                            .collect();
+                                        if state.library_cursor >= state.library_items.len() {
+                                            state.library_cursor =
+                                                state.library_items.len().saturating_sub(1);
+                                        }
+                                    }
+                                }
+                                "audit" => {
+                                    if let Some(arr) = d.get("items").and_then(Value::as_array) {
+                                        state.audit_log = arr
+                                            .iter()
+                                            .filter_map(|a| {
+                                                Some(state::AuditLine {
+                                                    id: a.get("id")?.as_i64()?,
+                                                    actor: a.get("actor")?.as_str()?.to_string(),
+                                                    action: a.get("action")?.as_str()?.to_string(),
+                                                    result: a
+                                                        .get("result")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("ok")
+                                                        .to_string(),
+                                                })
+                                            })
+                                            .collect();
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -215,7 +359,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
             if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
                 if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                    if handle_key(&mut state, &client, paths, &action_tx, key) {
+                    if handle_key(&mut state, paths, &action_tx, key) {
                         break;
                     }
                 }
@@ -235,7 +379,6 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
 fn handle_key(
     state: &mut UiState,
-    client: &SocketClient,
     paths: &Paths,
     action_tx: &Sender<ActionOutcome>,
     key: KeyEvent,
@@ -287,32 +430,16 @@ fn handle_key(
                 let q = state.browse_query.trim().to_string();
                 if !q.is_empty() {
                     if q.contains("spotify.com/playlist/") || q.starts_with("spotify:playlist:") {
-                        let _ = client.human_call("import_spotify", json!({ "url": q }));
-                        state.status_message = Some("Imported Spotify playlist".to_string());
-                    } else if let Ok(v) = client.call("search", json!({ "query": q, "limit": 20 }))
-                    {
-                        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
-                            state.browse_results = arr
-                                .iter()
-                                .filter_map(|it| {
-                                    Some(state::BrowseResult {
-                                        kind: it.get("kind")?.as_str()?.to_string(),
-                                        id: it
-                                            .get("source_id")
-                                            .or_else(|| it.get("browse_id"))?
-                                            .as_str()?
-                                            .to_string(),
-                                        title: it.get("title")?.as_str()?.to_string(),
-                                        subtitle: it
-                                            .get("artist")
-                                            .or_else(|| it.get("subtitle"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string(),
-                                    })
-                                })
-                                .collect();
-                        }
+                        spawn_human_action(paths, action_tx, "import_spotify", json!({ "url": q }));
+                        state.status_message = Some("Importing Spotify playlist...".to_string());
+                    } else {
+                        spawn_human_action(
+                            paths,
+                            action_tx,
+                            "search",
+                            json!({ "query": q, "limit": 20 }),
+                        );
+                        state.status_message = Some(format!("Searching: {q}..."));
                     }
                 }
             }
@@ -395,32 +522,32 @@ fn handle_key(
         KeyCode::Char('1') => state.tab = ActiveTab::Queue,
         KeyCode::Char('2') => {
             state.tab = ActiveTab::Lyrics;
-            refresh_lyrics(state, client);
+            spawn_lyrics_refresh(state, paths, action_tx);
         }
         KeyCode::Char('3') => state.tab = ActiveTab::Browse,
         KeyCode::Char('4') => {
             state.tab = ActiveTab::Library;
-            refresh_library(state, client);
+            spawn_library_refresh(paths, action_tx);
         }
         KeyCode::Char('5') => {
             state.tab = ActiveTab::Activity;
-            refresh_activity(state, client);
+            spawn_activity_refresh(paths, action_tx);
         }
         KeyCode::Tab => {
             state.tab = state.tab.next();
             match state.tab {
-                ActiveTab::Lyrics => refresh_lyrics(state, client),
-                ActiveTab::Library => refresh_library(state, client),
-                ActiveTab::Activity => refresh_activity(state, client),
+                ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
                 _ => {}
             }
         }
         KeyCode::BackTab => {
             state.tab = state.tab.prev();
             match state.tab {
-                ActiveTab::Lyrics => refresh_lyrics(state, client),
-                ActiveTab::Library => refresh_library(state, client),
-                ActiveTab::Activity => refresh_activity(state, client),
+                ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
                 _ => {}
             }
         }
@@ -432,15 +559,16 @@ fn handle_key(
             ActiveTab::Queue => {
                 if let Some(item) = state.queue.get(state.queue_cursor) {
                     let id = item.item_id;
-                    let _ = client.human_call("queue.jump", json!({ "item_id": id }));
-                    state.status_message = Some(format!("Playing: {}", item.track.title));
+                    let title = item.track.title.clone();
+                    spawn_human_action(paths, action_tx, "queue.jump", json!({ "item_id": id }));
+                    state.status_message = Some(format!("Loading: {title}"));
                 }
             }
             ActiveTab::Browse => {
                 if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
                     if res.kind == "track" || res.kind == "song" {
-                        let _ = client.human_call("play", json!({ "input": res.id }));
-                        state.status_message = Some(format!("Playing: {}", res.title));
+                        spawn_human_action(paths, action_tx, "play", json!({ "input": res.id }));
+                        state.status_message = Some(format!("Loading: {}", res.title));
                     } else if res.kind == "playlist" {
                         state.status_message = Some(format!("Playlist: {}", res.title));
                     }
@@ -449,8 +577,8 @@ fn handle_key(
             ActiveTab::Library => {
                 if let Some(item) = state.library_items.get(state.library_cursor).cloned() {
                     if item.section == "like" || item.section == "history" {
-                        let _ = client.human_call("play", json!({ "input": item.id }));
-                        state.status_message = Some(format!("Playing: {}", item.title));
+                        spawn_human_action(paths, action_tx, "play", json!({ "input": item.id }));
+                        state.status_message = Some(format!("Loading: {}", item.title));
                     }
                 }
             }
@@ -459,8 +587,12 @@ fn handle_key(
         KeyCode::Char('a') if state.tab == ActiveTab::Browse => {
             if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
                 if res.kind == "track" || res.kind == "song" {
-                    let _ =
-                        client.human_call("queue.add", json!({ "input": res.id, "next": true }));
+                    spawn_human_action(
+                        paths,
+                        action_tx,
+                        "queue.add",
+                        json!({ "input": res.id, "next": true }),
+                    );
                     state.status_message = Some(format!("Queued next: {}", res.title));
                 }
             }
@@ -469,26 +601,28 @@ fn handle_key(
             if state.tab == ActiveTab::Queue && state.queue_cursor + 1 < state.queue.len() {
                 let from = state.queue_cursor + 1;
                 let to = from + 1;
-                if client
-                    .human_call("queue.mv", json!({ "from": from, "to": to }))
-                    .is_ok()
-                {
-                    state.queue.swap(state.queue_cursor, state.queue_cursor + 1);
-                    state.queue_cursor += 1;
-                }
+                state.queue.swap(state.queue_cursor, state.queue_cursor + 1);
+                state.queue_cursor += 1;
+                spawn_human_action(
+                    paths,
+                    action_tx,
+                    "queue.mv",
+                    json!({ "from": from, "to": to }),
+                );
             }
         }
         KeyCode::Char('K') => {
             if state.tab == ActiveTab::Queue && state.queue_cursor > 0 {
                 let from = state.queue_cursor + 1;
                 let to = from - 1;
-                if client
-                    .human_call("queue.mv", json!({ "from": from, "to": to }))
-                    .is_ok()
-                {
-                    state.queue.swap(state.queue_cursor, state.queue_cursor - 1);
-                    state.queue_cursor -= 1;
-                }
+                state.queue.swap(state.queue_cursor, state.queue_cursor - 1);
+                state.queue_cursor -= 1;
+                spawn_human_action(
+                    paths,
+                    action_tx,
+                    "queue.mv",
+                    json!({ "from": from, "to": to }),
+                );
             }
         }
         KeyCode::Char('j') | KeyCode::Down => match state.tab {
@@ -577,7 +711,7 @@ fn run_palette_action(
         }
         "normalize:toggle" => {
             let next = if state.normalize { "off" } else { "on" };
-            spawn_human_action(paths, action_tx, "normalize", json!({ "mode": next }));
+            spawn_human_action(paths, action_tx, "normalize", json!({ "value": next }));
         }
         "browse" => {
             state.tab = ActiveTab::Browse;
@@ -597,94 +731,12 @@ fn run_palette_action(
     }
 }
 
-fn refresh_lyrics(state: &mut UiState, client: &SocketClient) {
-    if state.current.is_none() {
-        return;
-    }
-    if let Ok(v) = client.call("lyrics", json!({ "id": "current" })) {
-        if let Some(d) = v.get("data") {
-            if let Some(lrc) = d.get("synced_lrc").and_then(Value::as_str) {
-                state.synced_lyrics = state::parse_lrc(lrc);
-            }
-            if let Some(plain) = d.get("plain_text").and_then(Value::as_str) {
-                state.plain_lyrics = Some(plain.to_string());
-            }
-        }
-    }
-}
-
 fn refresh_proposals(state: &mut UiState, client: &SocketClient) {
     if let Ok(v) = client.call("proposals.ls", json!({ "status": "pending", "limit": 20 })) {
         if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
             state.pending_proposals = arr
                 .iter()
                 .filter_map(|p| serde_json::from_value::<state::ProposalSummary>(p.clone()).ok())
-                .collect();
-        }
-    }
-}
-
-fn refresh_library(state: &mut UiState, client: &SocketClient) {
-    let mut entries = Vec::new();
-    if let Ok(v) = client.call("playlist.ls", json!({})) {
-        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
-            for p in arr {
-                if let (Some(id), Some(name)) = (
-                    p.get("id").and_then(Value::as_i64),
-                    p.get("name").and_then(Value::as_str),
-                ) {
-                    let count = p.get("item_count").and_then(Value::as_i64).unwrap_or(0);
-                    entries.push(state::LibraryEntry {
-                        section: "playlist".to_string(),
-                        id: id.to_string(),
-                        title: name.to_string(),
-                        subtitle: format!("{count} tracks"),
-                    });
-                }
-            }
-        }
-    }
-    if let Ok(v) = client.call("yt.likes", json!({ "limit": 30 })) {
-        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
-            for t in arr {
-                if let (Some(id), Some(title)) = (
-                    t.get("source_id").and_then(Value::as_str),
-                    t.get("title").and_then(Value::as_str),
-                ) {
-                    entries.push(state::LibraryEntry {
-                        section: "like".to_string(),
-                        id: id.to_string(),
-                        title: title.to_string(),
-                        subtitle: t
-                            .get("artist")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    });
-                }
-            }
-        }
-    }
-    state.library_items = entries;
-}
-
-fn refresh_activity(state: &mut UiState, client: &SocketClient) {
-    if let Ok(v) = client.call("audit", json!({ "limit": 40 })) {
-        if let Some(arr) = v.pointer("/data/items").and_then(Value::as_array) {
-            state.audit_log = arr
-                .iter()
-                .filter_map(|a| {
-                    Some(state::AuditLine {
-                        id: a.get("id")?.as_i64()?,
-                        actor: a.get("actor")?.as_str()?.to_string(),
-                        action: a.get("action")?.as_str()?.to_string(),
-                        result: a
-                            .get("result")
-                            .and_then(Value::as_str)
-                            .unwrap_or("ok")
-                            .to_string(),
-                    })
-                })
                 .collect();
         }
     }
