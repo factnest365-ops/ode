@@ -1,0 +1,438 @@
+//! One ffmpeg decoder child + bounded PCM channel (~1 s max), and the
+//! shared mixing state touched by the output callback / null consumer.
+
+use crate::player::backend::AudioSettings;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+
+pub const SAMPLE_RATE: u64 = 48000;
+pub const CHANNELS: usize = 2;
+pub const CHUNK_FRAMES: usize = 2048;
+pub const CHANNEL_BOUND: usize = 24; // 24 * 2048 frames ~= 1.02 s
+
+/// Exact ffmpeg argv for one decoder spawn (Phase 0 amendment).
+pub fn build_ffmpeg_args(
+    source: &str,
+    start_pos_secs: f64,
+    settings: &AudioSettings,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+    ];
+    if start_pos_secs > 0.05 {
+        args.push("-ss".to_string());
+        args.push(format!("{start_pos_secs:.3}"));
+    }
+    if source.starts_with("http://") || source.starts_with("https://") {
+        for a in [
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "5",
+        ] {
+            args.push(a.to_string());
+        }
+    }
+    args.push("-i".to_string());
+    args.push(source.to_string());
+
+    let mut filters: Vec<String> = Vec::new();
+    if settings.normalize {
+        filters.push("loudnorm=I=-16:TP=-1.5:LRA=11".to_string());
+    }
+    if let Some(eq) = settings.eq.ffmpeg_filter() {
+        filters.push(eq);
+    }
+    if (settings.speed - 1.0).abs() > 0.0001 {
+        filters.push(format!("atempo={}", settings.speed));
+    }
+    if !filters.is_empty() {
+        args.push("-af".to_string());
+        args.push(filters.join(","));
+    }
+    for a in ["-vn", "-f", "f32le", "-ar", "48000", "-ac", "2", "-"] {
+        args.push(a.to_string());
+    }
+    args
+}
+
+pub struct Decoder {
+    rx: Receiver<Vec<f32>>,
+    cur: Vec<f32>,
+    cur_off: usize,
+    disconnected: AtomicBool,
+    frames_read: Arc<AtomicU64>,
+    consumed_out: Arc<AtomicU64>,
+    child: Arc<Mutex<Child>>,
+    start_pos_secs: f64,
+    speed: f32,
+    duration_src_secs: Option<f64>,
+    stderr_tail: Arc<Mutex<String>>,
+}
+
+impl Decoder {
+    pub fn pid(&self) -> i32 {
+        self.child.lock().map(|c| c.id() as i32).unwrap_or(-1)
+    }
+    fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    pub fn source_position(&self) -> f64 {
+        self.start_pos_secs
+            + (self.consumed_out.load(Ordering::Relaxed) as f64 / SAMPLE_RATE as f64)
+                * self.speed as f64
+    }
+    pub fn remaining_frames(&self) -> u64 {
+        match self.duration_src_secs {
+            Some(d) => {
+                let remaining_src = (d - self.source_position()).max(0.0);
+                (remaining_src * SAMPLE_RATE as f64 / self.speed.max(0.01) as f64) as u64
+            }
+            None => u64::MAX,
+        }
+    }
+    pub fn buffered_frames(&self) -> u64 {
+        self.frames_read
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.consumed_out.load(Ordering::Relaxed))
+    }
+    pub fn is_drained(&self) -> bool {
+        self.disconnected.load(Ordering::Relaxed) && self.cur_off >= self.cur.len()
+    }
+    pub fn pull_into(&mut self, out: &mut [f32]) -> usize {
+        let want = out.len() / CHANNELS;
+        let mut filled = 0usize;
+        while filled < want {
+            if self.cur_off >= self.cur.len() {
+                match self.rx.try_recv() {
+                    Ok(chunk) => {
+                        self.cur = chunk;
+                        self.cur_off = 0;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.disconnected.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            let avail = (self.cur.len() - self.cur_off) / CHANNELS;
+            let take = avail.min(want - filled);
+            if take == 0 {
+                break;
+            }
+            let s0 = self.cur_off;
+            let d0 = filled * CHANNELS;
+            out[d0..d0 + take * CHANNELS].copy_from_slice(&self.cur[s0..s0 + take * CHANNELS]);
+            self.cur_off += take * CHANNELS;
+            filled += take;
+        }
+        if filled > 0 {
+            self.consumed_out
+                .fetch_add(filled as u64, Ordering::Relaxed);
+        }
+        filled
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+pub fn spawn_decoder(
+    source: &str,
+    start_pos_secs: f64,
+    duration_src_secs: Option<f64>,
+    settings: &AudioSettings,
+) -> Result<Decoder, String> {
+    let ffmpeg = crate::resolve::ytdlp::binary_in_path("ffmpeg")
+        .ok_or_else(|| "missing_binary: ffmpeg not found on PATH".to_string())?;
+    let args = build_ffmpeg_args(source, start_pos_secs, settings);
+    let mut child = Command::new(&ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ffmpeg failed: {e}"))?;
+
+    let frames_read = Arc::new(AtomicU64::new(0));
+    let consumed_out = Arc::new(AtomicU64::new(0));
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let (tx, rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = sync_channel(CHANNEL_BOUND);
+
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let frames_writer = frames_read.clone();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; CHUNK_FRAMES * CHANNELS * 4];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let usable = n - (n % 4);
+                    let mut samples = Vec::with_capacity(usable / 4);
+                    for chunk in buf[..usable].as_chunks::<4>().0 {
+                        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                    let frames = (samples.len() / CHANNELS) as u64;
+                    if tx.send(samples).is_err() {
+                        break;
+                    }
+                    frames_writer.fetch_add(frames, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = crate::redact::redact(&String::from_utf8_lossy(&buf[..n]));
+                        if let Ok(mut t) = tail.lock() {
+                            t.push_str(&text);
+                            if t.len() > 8192 {
+                                let cut = t.len() / 2;
+                                t.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(Decoder {
+        rx,
+        cur: Vec::new(),
+        cur_off: 0,
+        disconnected: AtomicBool::new(false),
+        frames_read,
+        consumed_out,
+        child: Arc::new(Mutex::new(child)),
+        start_pos_secs,
+        speed: settings.speed,
+        duration_src_secs,
+        stderr_tail,
+    })
+}
+
+/// Mixing state shared with the audio callback. Volume/crossfade are
+/// atomics so the callback never needs the settings lock.
+pub struct Shared {
+    pub primary: Option<Decoder>,
+    pub next: Option<Decoder>,
+    mixing: bool,
+    fade_done_frames: u64,
+    pub ended: AtomicBool,
+    pub promoted: AtomicU64,
+    pub error_taken: bool,
+    pub volume_percent: AtomicU32,
+    pub crossfade_secs_bits: AtomicU32,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            primary: None,
+            next: None,
+            mixing: false,
+            fade_done_frames: 0,
+            ended: AtomicBool::new(false),
+            promoted: AtomicU64::new(0),
+            error_taken: false,
+            volume_percent: AtomicU32::new(80),
+            crossfade_secs_bits: AtomicU32::new(0.0f32.to_bits()),
+        }
+    }
+}
+
+impl Shared {
+    fn crossfade_frames(&self) -> u64 {
+        (f32::from_bits(self.crossfade_secs_bits.load(Ordering::Relaxed)) * SAMPLE_RATE as f32)
+            as u64
+    }
+    pub fn promote(&mut self) {
+        if self.next.is_some() {
+            self.primary = self.next.take();
+            self.mixing = false;
+            self.fade_done_frames = 0;
+            self.promoted.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub fn reset_mix(&mut self) {
+        self.mixing = false;
+        self.fade_done_frames = 0;
+    }
+    /// Pull interleaved stereo frames; returns frames written.
+    pub fn pull(&mut self, out: &mut [f32]) -> usize {
+        let requested = out.len() / CHANNELS;
+        if requested == 0 {
+            return 0;
+        }
+        if self.primary.is_none() {
+            if self.next.is_some() {
+                self.promote();
+            } else {
+                return 0;
+            }
+        }
+        let xf = self.crossfade_frames();
+        if !self.mixing && xf > 0 && self.next.is_some() {
+            let start = {
+                let p = self.primary.as_ref().unwrap();
+                match p.duration_src_secs {
+                    Some(_) => p.remaining_frames() <= xf,
+                    None => {
+                        p.is_drained()
+                            || (p.disconnected.load(Ordering::Relaxed) && p.buffered_frames() <= xf)
+                    }
+                }
+            };
+            if start {
+                self.mixing = true;
+                self.fade_done_frames = 0;
+            }
+        }
+        if self.mixing && self.next.is_some() {
+            let mut tmp1 = vec![0f32; out.len()];
+            let mut tmp2 = vec![0f32; out.len()];
+            let n1 = self.primary.as_mut().unwrap().pull_into(&mut tmp1);
+            let n2 = self.next.as_mut().unwrap().pull_into(&mut tmp2);
+            let window_left = xf.saturating_sub(self.fade_done_frames) as usize;
+            let n = n1.max(n2).min(window_left.max(1));
+            for i in 0..n {
+                let progress =
+                    ((self.fade_done_frames + i as u64) as f32 / xf.max(1) as f32).clamp(0.0, 1.0);
+                let gp = (progress * std::f32::consts::FRAC_PI_2).cos();
+                let gn = (progress * std::f32::consts::FRAC_PI_2).sin();
+                for ch in 0..CHANNELS {
+                    out[i * CHANNELS + ch] =
+                        tmp1[i * CHANNELS + ch] * gp + tmp2[i * CHANNELS + ch] * gn;
+                }
+            }
+            self.fade_done_frames += n as u64;
+            let primary_drained = self
+                .primary
+                .as_ref()
+                .map(|p| p.is_drained())
+                .unwrap_or(true);
+            if primary_drained || self.fade_done_frames >= xf {
+                self.promote();
+                if n < requested {
+                    let rest = self.pull(&mut out[n * CHANNELS..]);
+                    return n + rest;
+                }
+            }
+            return n;
+        }
+        let n = self.primary.as_mut().unwrap().pull_into(out);
+        if n < requested {
+            let drained = self
+                .primary
+                .as_ref()
+                .map(|p| p.is_drained())
+                .unwrap_or(false);
+            if drained {
+                if self.next.is_some() {
+                    self.promote();
+                    let rest = self.pull(&mut out[n * CHANNELS..]);
+                    return n + rest;
+                }
+                self.ended.store(true, Ordering::Relaxed);
+            }
+        }
+        n
+    }
+    pub fn take_error(&mut self) -> Option<String> {
+        if self.error_taken {
+            return None;
+        }
+        let p = self.primary.as_ref()?;
+        if p.disconnected.load(Ordering::Relaxed)
+            && p.frames_read.load(Ordering::Relaxed) == 0
+            && p.consumed_out.load(Ordering::Relaxed) == 0
+        {
+            self.error_taken = true;
+            let tail = p
+                .stderr_tail
+                .lock()
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default();
+            if tail.is_empty() {
+                Some("decoder exited without producing audio".to_string())
+            } else {
+                Some(crate::redact::redact(&tail))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::EqPreset;
+
+    fn test_settings() -> AudioSettings {
+        AudioSettings {
+            volume: 80,
+            speed: 1.0,
+            eq: EqPreset::Bass,
+            normalize: true,
+            crossfade_secs: 2.0,
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_for_http_include_reconnect_and_filters() {
+        let args = build_ffmpeg_args("https://example.com/stream?x=1", 30.0, &test_settings());
+        let joined = args.join(" ");
+        assert!(args.contains(&"-ss".to_string()), "{joined}");
+        assert!(joined.contains("-reconnect 1"), "{joined}");
+        assert!(joined.contains("-reconnect_streamed 1"), "{joined}");
+        assert!(joined.contains("-reconnect_delay_max 5"), "{joined}");
+        assert!(joined.contains("loudnorm=I=-16:TP=-1.5:LRA=11"), "{joined}");
+        assert!(joined.contains("equalizer=f=60"), "{joined}");
+        assert!(joined.contains("-f f32le"), "{joined}");
+        assert!(joined.contains("-ar 48000"), "{joined}");
+        assert!(joined.contains("-ac 2"), "{joined}");
+    }
+
+    #[test]
+    fn ffmpeg_args_for_local_file_have_no_reconnect() {
+        let mut s = test_settings();
+        s.speed = 1.5;
+        let args = build_ffmpeg_args("/music/song.flac", 0.0, &s);
+        let joined = args.join(" ");
+        assert!(!joined.contains("-reconnect"), "{joined}");
+        assert!(!joined.contains("-ss"), "{joined}");
+        assert!(joined.contains("atempo=1.5"), "{joined}");
+    }
+
+    #[test]
+    fn flat_eq_off_has_no_equalizer() {
+        let mut s = test_settings();
+        s.eq = EqPreset::Off;
+        s.normalize = false;
+        let args = build_ffmpeg_args("/music/song.flac", 0.0, &s);
+        assert!(!args.iter().any(|a| a == "-af"), "{args:?}");
+    }
+}

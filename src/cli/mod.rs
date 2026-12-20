@@ -1,0 +1,1011 @@
+//! Agent CLI (`deck <cmd> --json`). Pure socket client: wakes the daemon on
+//! demand, speaks one-line JSON requests, prints the standard envelope and
+//! maps error codes to the spec exit codes.
+
+use crate::config::Paths;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_RUNTIME: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_AUTH: i32 = 3;
+pub const EXIT_CONFIRM: i32 = 4;
+pub const EXIT_NOT_FOUND: i32 = 5;
+
+pub fn exit_code_for(code: &str) -> i32 {
+    match code {
+        "invalid_argument" | "usage" | "unknown_method" => EXIT_USAGE,
+        "auth_required" | "auth_expired" => EXIT_AUTH,
+        "confirmation_required" => EXIT_CONFIRM,
+        "not_found" | "unavailable" => EXIT_NOT_FOUND,
+        _ => EXIT_RUNTIME,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Global {
+    json: bool,
+    fields: Option<Vec<String>>,
+    limit: Option<u64>,
+    timeout_ms: u64,
+}
+
+struct ClientError {
+    code: String,
+    message: String,
+    retryable: bool,
+}
+
+impl ClientError {
+    fn new(code: &str, message: String, retryable: bool) -> Self {
+        ClientError {
+            code: code.to_string(),
+            message,
+            retryable,
+        }
+    }
+    fn envelope(&self) -> Value {
+        json!({"ok": false, "error": {"code": self.code, "message": crate::redact::redact(&self.message), "retryable": self.retryable}})
+    }
+    fn exit_code(&self) -> i32 {
+        exit_code_for(&self.code)
+    }
+}
+
+fn ok_envelope(data: Value) -> Value {
+    json!({"ok": true, "data": data})
+}
+
+fn apply_fields(data: Value, fields: &[String]) -> Value {
+    match data {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for f in fields {
+                if let Some(v) = map.get(f) {
+                    out.insert(f.clone(), v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| apply_fields(item, fields))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn print_result(global: &Global, resp: &Value) -> i32 {
+    let is_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if global.json {
+        let shaped = if is_ok {
+            let data = resp.get("data").cloned().unwrap_or(Value::Null);
+            let data = match &global.fields {
+                Some(fields) => apply_fields(data, fields),
+                None => data,
+            };
+            ok_envelope(data)
+        } else {
+            resp.clone()
+        };
+        println!("{shaped}");
+        std::io::stdout().flush().ok();
+    } else if is_ok {
+        let data = resp.get("data").cloned().unwrap_or(Value::Null);
+        match &data {
+            Value::Object(_) => {
+                if let Some(s) = data.get("state").and_then(|v| v.as_str()) {
+                    println!("state: {s}");
+                }
+                if let Some(pos) = data.get("position_secs").and_then(|v| v.as_f64()) {
+                    println!("position: {pos:.1}s");
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&data).unwrap_or_default()
+                );
+            }
+            Value::Array(_) => println!(
+                "{}",
+                serde_json::to_string_pretty(&data).unwrap_or_default()
+            ),
+            other => println!("{other}"),
+        }
+    } else {
+        let code = resp
+            .pointer("/error/code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("runtime_error");
+        let msg = resp
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("error");
+        eprintln!("error [{code}]: {}", crate::redact::redact(msg));
+    }
+    if is_ok {
+        EXIT_OK
+    } else {
+        let code = resp
+            .pointer("/error/code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("runtime_error");
+        exit_code_for(code)
+    }
+}
+
+fn print_client_error(global: &Global, e: &ClientError) -> i32 {
+    if global.json {
+        println!("{}", e.envelope());
+    } else {
+        eprintln!("error [{}]: {}", e.code, crate::redact::redact(&e.message));
+    }
+    e.exit_code()
+}
+
+// ---------------------------------------------------------------------------
+// Socket client + wake-on-demand
+// ---------------------------------------------------------------------------
+
+fn connect(paths: &Paths) -> std::io::Result<UnixStream> {
+    UnixStream::connect(paths.socket_path())
+}
+
+fn spawn_daemon(paths: &Paths, extra_args: &[String]) -> Result<(), ClientError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        ClientError::new(
+            "runtime_error",
+            format!("cannot locate deck binary: {e}"),
+            false,
+        )
+    })?;
+    paths.ensure().map_err(|e| {
+        ClientError::new(
+            "runtime_error",
+            format!("cannot create state dirs: {e}"),
+            false,
+        )
+    })?;
+    let log_path = paths.log_path();
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| ClientError::new("runtime_error", format!("cannot open log: {e}"), true))?;
+    let log_err = log
+        .try_clone()
+        .unwrap_or_else(|_| std::fs::File::create("/dev/null").unwrap());
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "start", "--foreground"]);
+    for a in extra_args {
+        cmd.arg(a);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log_err);
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| ClientError::new("runtime_error", format!("cannot spawn deckd: {e}"), true))?;
+    Ok(())
+}
+
+/// Connect, spawning the daemon (detached) if the socket is missing/stale.
+/// Waits up to `timeout_ms` for readiness.
+fn connect_waking(
+    paths: &Paths,
+    timeout_ms: u64,
+    extra_args: &[String],
+) -> Result<UnixStream, ClientError> {
+    if let Ok(s) = connect(paths) {
+        return Ok(s);
+    }
+    spawn_daemon(paths, extra_args)?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    loop {
+        if let Ok(s) = connect(paths) {
+            return Ok(s);
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::new(
+                "runtime_error",
+                "daemon did not become ready within timeout".to_string(),
+                true,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn request_raw(
+    stream: &UnixStream,
+    method: &str,
+    params: Value,
+    timeout_ms: u64,
+) -> Result<Value, ClientError> {
+    let read_timeout = Duration::from_millis(timeout_ms.max(30_000));
+    stream.set_read_timeout(Some(read_timeout)).ok();
+    let mut writer = BufWriter::new(
+        stream
+            .try_clone()
+            .map_err(|e| ClientError::new("runtime_error", format!("clone socket: {e}"), true))?,
+    );
+    let req = json!({"method": method, "params": params});
+    writeln!(writer, "{req}")
+        .map_err(|e| ClientError::new("runtime_error", format!("send: {e}"), true))?;
+    writer
+        .flush()
+        .map_err(|e| ClientError::new("runtime_error", format!("flush: {e}"), true))?;
+    drop(writer);
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| ClientError::new("runtime_error", format!("clone socket: {e}"), true))?,
+    );
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| ClientError::new("runtime_error", format!("read reply: {e}"), true))?;
+    if n == 0 {
+        return Err(ClientError::new(
+            "runtime_error",
+            "daemon closed connection".to_string(),
+            true,
+        ));
+    }
+    serde_json::from_str(line.trim())
+        .map_err(|e| ClientError::new("runtime_error", format!("bad daemon reply: {e}"), true))
+}
+
+fn daemon_request(
+    paths: &Paths,
+    global: &Global,
+    method: &str,
+    params: Value,
+    wake: bool,
+    daemon_extra: &[String],
+) -> Result<Value, ClientError> {
+    let stream = if wake {
+        connect_waking(paths, global.timeout_ms, daemon_extra)?
+    } else {
+        connect(paths).map_err(|_| {
+            ClientError::new("not_found", "daemon is not running".to_string(), false)
+        })?
+    };
+    request_raw(&stream, method, params, global.timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing helpers
+// ---------------------------------------------------------------------------
+
+fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
+    let mut g = Global {
+        json: false,
+        fields: None,
+        limit: None,
+        timeout_ms: 5000,
+    };
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                g.json = true;
+            }
+            "--fields" if i + 1 < args.len() => {
+                g.fields = Some(
+                    args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+                i += 1;
+            }
+            "--limit" if i + 1 < args.len() => {
+                g.limit = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--timeout" if i + 1 < args.len() => {
+                g.timeout_ms = args[i + 1].parse().unwrap_or(5000);
+                i += 1;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    (g, rest)
+}
+
+fn usage_err(global: &Global, msg: &str) -> i32 {
+    print_client_error(
+        global,
+        &ClientError::new("invalid_argument", msg.to_string(), false),
+    )
+}
+
+fn parse_relative_or_abs(tok: &str) -> Option<Value> {
+    // Returns params fragment: {"delta": x} for +/-prefixed, {"value": x} absolute.
+    if let Some(rest) = tok.strip_prefix('+') {
+        rest.parse::<f64>().ok().map(|v| json!({"delta": v}))
+    } else if let Some(rest) = tok.strip_prefix('-') {
+        rest.parse::<f64>().ok().map(|v| json!({"delta": -v}))
+    } else {
+        tok.parse::<f64>().ok().map(|v| json!({"value": v}))
+    }
+}
+
+fn human_help() -> String {
+    "deck - agent-first music client (Phase 1 spine)\n\
+     \n\
+     deck play [<url|video_id|path>] [--json]\n\
+     deck pause|resume|toggle|stop|next|prev\n\
+     deck seek <sec|+10|-10>\n\
+     deck volume <0-100|+5|-5> | speed <0.5-2.0> | eq <preset|off|list>\n\
+     deck normalize <on|off> | crossfade <0-12> | sleep <minutes|off>\n\
+     deck queue ls|add|rm|mv|clear|shuffle|repeat|save\n\
+     deck playlist ls|show|create|add|rm-item|rename|delete\n\
+     deck history [--limit 50] | status | events\n\
+     deck daemon [start|stop|status|pid]\n\
+     deck help --agent   (machine-readable schema)\n"
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// help --agent schema
+// ---------------------------------------------------------------------------
+
+fn agent_help() -> Value {
+    json!({
+        "name": "deck",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "Agent-first music client CLI. All commands accept --json, --fields a,b,c, --limit <n>, --timeout <ms>. Success envelope {\"ok\":true,\"data\":{...}}; error {\"ok\":false,\"error\":{\"code\",\"message\",\"retryable\"}}.",
+        "exit_codes": {"0": "ok", "1": "runtime error", "2": "usage/bad args", "3": "auth required/expired", "4": "confirmation required", "5": "not found"},
+        "global_flags": ["--json", "--fields <a,b,c>", "--limit <n>", "--timeout <ms>"],
+        "commands": [
+            {"name": "daemon", "args": "[start|stop|status|pid]", "flags": ["--foreground (hidden)", "--audio-sink <coreaudio|null> (hidden)"], "returns": {"running": "bool", "pid": "int|null"}},
+            {"name": "status", "returns": ["state", "position_secs", "duration_secs", "volume", "speed", "eq", "normalize", "crossfade_secs", "repeat", "shuffle", "queue_len", "current", "rss_kb", "decoder_rss_kb", "pid"]},
+            {"name": "events", "returns": "NDJSON stream of {event,ts,data}: track_changed, state_changed, queue_updated, progress (~2-4Hz), error, human_override, proposal_created, proposal_applied, sync_complete"},
+            {"name": "help", "args": "--agent", "returns": "this schema"},
+            {"name": "play", "args": "[<url|video_id|path>]", "returns": "status object"},
+            {"name": "pause|resume|toggle|stop|next|prev", "returns": "status object"},
+            {"name": "seek", "args": "<sec|+10|-10>", "returns": {"position_secs": "number"}},
+            {"name": "volume", "args": "<0-100|+5|-5>", "returns": {"volume": "int 0-100"}},
+            {"name": "speed", "args": "<0.5-2.0>", "returns": {"speed": "number"}},
+            {"name": "eq", "args": "<flat|bass|vocal|bright|night|off|list>", "returns": {"eq": "string"} },
+            {"name": "normalize", "args": "<on|off>", "returns": {"normalize": "bool"}},
+            {"name": "crossfade", "args": "<0-12>", "returns": {"crossfade_secs": "number"}},
+            {"name": "sleep", "args": "<minutes|off>", "returns": {"sleep_until": "int|null"}},
+            {"name": "queue ls", "returns": {"items": ["{item_id,pos,track_id,origin,track}"], "total": "int"}},
+            {"name": "queue add", "args": "<url|id|path> [--next]", "returns": "queue item"},
+            {"name": "queue rm", "args": "<item_id>", "returns": {"removed_item_id": "int"}},
+            {"name": "queue mv", "args": "<from> <to> (1-based positions)", "returns": {"from": "int", "to": "int"}},
+            {"name": "queue clear", "flags": ["--played"], "returns": {"queue_len": "int"}},
+            {"name": "queue shuffle", "args": "<on|off|toggle>", "returns": {"shuffle": "bool"}},
+            {"name": "queue repeat", "args": "<off|one|all>", "returns": {"repeat": "string"}},
+            {"name": "queue save", "args": "<name>", "returns": {"playlist_id": "int", "name": "string", "items": "int"}},
+            {"name": "history", "flags": ["--limit <n>"], "returns": {"items": ["{id,track_id,started_at,ended_at,completion_ratio,skipped,actor,title,artist}"]}},
+            {"name": "playlist ls", "returns": {"items": ["{id,name,source,item_count}"]}},
+            {"name": "playlist show", "args": "<id|name>", "returns": {"id": "int", "name": "string", "items": "tracks"}},
+            {"name": "playlist create", "args": "<name>", "returns": {"id": "int", "name": "string"}},
+            {"name": "playlist add", "args": "<playlist> <url|id|path>", "returns": {"playlist_id": "int", "track": "track"}},
+            {"name": "playlist rm-item", "args": "<playlist> <index 1-based>", "returns": {"removed": "bool"}},
+            {"name": "playlist rename", "args": "<playlist> <new_name>", "returns": {"id": "int", "name": "string"}},
+            {"name": "playlist delete", "args": "<playlist>", "flags": ["--confirm [token]"], "returns": {"deleted": "bool"}, "note": "non-empty playlists require --confirm (exit 4 without it; a proposal token is issued)"}
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Main dispatch
+// ---------------------------------------------------------------------------
+
+pub fn run(args: &[String]) -> i32 {
+    let (global, rest) = extract_globals(args);
+    let paths = Paths::from_env();
+
+    if rest.is_empty() {
+        if global.json {
+            println!("{}", ok_envelope(agent_help()));
+        } else {
+            print!("{}", human_help());
+        }
+        return EXIT_OK;
+    }
+
+    let cmd = rest[0].as_str();
+    let cmd_args: Vec<String> = rest[1..].to_vec();
+
+    match cmd {
+        "help" => {
+            if cmd_args.iter().any(|a| a == "--agent") || global.json {
+                println!("{}", ok_envelope(agent_help()));
+            } else {
+                print!("{}", human_help());
+            }
+            EXIT_OK
+        }
+        "ui" => {
+            // TUI lands in Phase 5; the spine reports this honestly.
+            print_client_error(
+                &global,
+                &ClientError::new(
+                    "not_implemented",
+                    "deck ui (TUI) is not built yet (Phase 5)".to_string(),
+                    false,
+                ),
+            )
+        }
+        "daemon" => run_daemon(&global, &paths, &cmd_args),
+        "events" => run_events(&global, &paths),
+        "status" => run_simple(&global, &paths, "status", json!({})),
+        "play" => {
+            let input = cmd_args.first().cloned();
+            let params = match input {
+                Some(s) => json!({"input": s}),
+                None => json!({}),
+            };
+            run_simple(&global, &paths, "play", params)
+        }
+        "pause" => run_simple(&global, &paths, "pause", json!({})),
+        "resume" => run_simple(&global, &paths, "resume", json!({})),
+        "toggle" => run_simple(&global, &paths, "toggle", json!({})),
+        "stop" => run_simple(&global, &paths, "stop", json!({})),
+        "next" => run_simple(&global, &paths, "next", json!({})),
+        "prev" => run_simple(&global, &paths, "prev", json!({})),
+        "seek" => {
+            let tok = match cmd_args.first() {
+                Some(t) => t.clone(),
+                None => return usage_err(&global, "seek requires <sec|+10|-10>"),
+            };
+            let params = if let Some(rest) = tok.strip_prefix('+') {
+                match rest.parse::<f64>() {
+                    Ok(v) => json!({"delta": v}),
+                    Err(_) => return usage_err(&global, &format!("invalid seek value: {tok}")),
+                }
+            } else if let Some(rest) = tok.strip_prefix('-') {
+                match rest.parse::<f64>() {
+                    Ok(v) => json!({"delta": -v}),
+                    Err(_) => return usage_err(&global, &format!("invalid seek value: {tok}")),
+                }
+            } else {
+                match tok.parse::<f64>() {
+                    Ok(v) => json!({"sec": v}),
+                    Err(_) => return usage_err(&global, &format!("invalid seek value: {tok}")),
+                }
+            };
+            run_simple(&global, &paths, "seek", params)
+        }
+        "volume" => {
+            let tok = match cmd_args.first() {
+                Some(t) => t.clone(),
+                None => return usage_err(&global, "volume requires <0-100|+5|-5>"),
+            };
+            let params = match parse_relative_or_abs(&tok) {
+                Some(p) => {
+                    // Absolute values must be integers 0-100 at the CLI edge.
+                    if let Some(v) = p.get("value") {
+                        let iv = v.as_f64().unwrap_or(-1.0);
+                        if iv < 0.0 || iv > 100.0 || iv.fract() != 0.0 {
+                            return usage_err(&global, "volume must be 0-100 or a +/- delta");
+                        }
+                        json!({"value": iv as i64})
+                    } else if let Some(d) = p.get("delta") {
+                        json!({"delta": d.as_f64().unwrap() as i64})
+                    } else {
+                        p
+                    }
+                }
+                None => return usage_err(&global, &format!("invalid volume value: {tok}")),
+            };
+            run_simple(&global, &paths, "volume", params)
+        }
+        "speed" => {
+            let tok = match cmd_args.first().and_then(|t| t.parse::<f64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(&global, "speed requires a number 0.5-2.0"),
+            };
+            if !(0.5..=2.0).contains(&tok) {
+                return usage_err(&global, "speed must be between 0.5 and 2.0");
+            }
+            run_simple(&global, &paths, "speed", json!({"value": tok}))
+        }
+        "eq" => {
+            let tok = match cmd_args.first() {
+                Some(t) => t.clone(),
+                None => return usage_err(&global, "eq requires <preset|off|list>"),
+            };
+            run_simple(&global, &paths, "eq", json!({"preset": tok}))
+        }
+        "normalize" => {
+            let tok = match cmd_args.first() {
+                Some(t) => t.clone(),
+                None => return usage_err(&global, "normalize requires <on|off>"),
+            };
+            if tok != "on" && tok != "off" {
+                return usage_err(&global, "normalize requires on|off");
+            }
+            run_simple(&global, &paths, "normalize", json!({"value": tok}))
+        }
+        "crossfade" => {
+            let tok = match cmd_args.first().and_then(|t| t.parse::<f64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(&global, "crossfade requires seconds 0-12"),
+            };
+            if !(0.0..=12.0).contains(&tok) {
+                return usage_err(&global, "crossfade must be between 0 and 12");
+            }
+            run_simple(&global, &paths, "crossfade", json!({"value": tok}))
+        }
+        "sleep" => {
+            let tok = match cmd_args.first() {
+                Some(t) => t.clone(),
+                None => return usage_err(&global, "sleep requires <minutes|off>"),
+            };
+            let params = if tok == "off" {
+                json!({"minutes": null})
+            } else {
+                match tok.parse::<f64>() {
+                    Ok(v) if v > 0.0 => json!({"minutes": v}),
+                    _ => return usage_err(&global, "sleep requires minutes > 0 or off"),
+                }
+            };
+            run_simple(&global, &paths, "sleep", params)
+        }
+        "queue" => run_queue(&global, &paths, &cmd_args),
+        "history" => {
+            let limit = global.limit.unwrap_or(50);
+            run_simple(&global, &paths, "history", json!({"limit": limit}))
+        }
+        "playlist" => run_playlist(&global, &paths, &cmd_args),
+        _ => usage_err(
+            &global,
+            &format!("unknown command: {cmd} (try `deck help --agent`)"),
+        ),
+    }
+}
+
+fn run_simple(global: &Global, paths: &Paths, method: &str, params: Value) -> i32 {
+    match daemon_request(paths, global, method, params, true, &[]) {
+        Ok(resp) => print_result(global, &resp),
+        Err(e) => print_client_error(global, &e),
+    }
+}
+
+fn run_events(global: &Global, paths: &Paths) -> i32 {
+    let stream = match connect_waking(paths, global.timeout_ms, &[]) {
+        Ok(s) => s,
+        Err(e) => return print_client_error(global, &e),
+    };
+    let mut writer = BufWriter::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            return print_client_error(
+                global,
+                &ClientError::new("runtime_error", format!("clone socket: {e}"), true),
+            )
+        }
+    });
+    if writeln!(
+        writer,
+        "{}",
+        json!({"method": "events.subscribe", "params": {}})
+    )
+    .is_err()
+    {
+        return print_client_error(
+            global,
+            &ClientError::new("runtime_error", "send subscribe failed".to_string(), true),
+        );
+    }
+    if writer.flush().is_err() {
+        return print_client_error(
+            global,
+            &ClientError::new("runtime_error", "flush subscribe failed".to_string(), true),
+        );
+    }
+    drop(writer);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    // First line is the subscribe ack.
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            return print_client_error(
+                global,
+                &ClientError::new(
+                    "runtime_error",
+                    "daemon closed events stream".to_string(),
+                    true,
+                ),
+            )
+        }
+        Ok(_) => {}
+    }
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return EXIT_OK,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if global.json {
+                    println!("{trimmed}");
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(v) => {
+                            let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("?");
+                            println!("[{ev}] {}", v.get("data").cloned().unwrap_or(Value::Null));
+                        }
+                        Err(_) => println!("{trimmed}"),
+                    }
+                }
+                std::io::stdout().flush().ok();
+            }
+            Err(_) => return EXIT_OK,
+        }
+    }
+}
+
+fn run_daemon(global: &Global, paths: &Paths, args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    // Hidden flags.
+    let mut audio_sink: Option<String> = None;
+    let mut idle_timeout: Option<String> = None;
+    let mut foreground = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--audio-sink" if i + 1 < args.len() => {
+                audio_sink = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--idle-timeout" if i + 1 < args.len() => {
+                idle_timeout = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            "--foreground" => {
+                foreground = true;
+                i += 1;
+                continue;
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let sub = positional.first().map(|s| s.as_str()).unwrap_or(sub);
+
+    match sub {
+        "start" => {
+            if foreground {
+                // Should be intercepted in main.rs; be forgiving here.
+                let cfg = crate::daemon::DaemonConfig {
+                    paths: paths.clone(),
+                    idle_timeout_secs: idle_timeout
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or_else(crate::config::idle_timeout_secs),
+                    audio_sink: audio_sink.unwrap_or_else(crate::config::audio_sink),
+                };
+                return match crate::daemon::run_foreground(cfg) {
+                    Ok(()) => EXIT_OK,
+                    Err(e) => {
+                        let ce = ClientError::new("runtime_error", e, false);
+                        print_client_error(global, &ce)
+                    }
+                };
+            }
+            // Already running?
+            if let Ok(resp) = daemon_request(paths, global, "ping", json!({}), false, &[]) {
+                return print_result(global, &resp);
+            }
+            let mut extra: Vec<String> = Vec::new();
+            if let Some(sink) = &audio_sink {
+                extra.push("--audio-sink".to_string());
+                extra.push(sink.clone());
+            }
+            if let Some(idle) = &idle_timeout {
+                extra.push("--idle-timeout".to_string());
+                extra.push(idle.clone());
+            }
+            match connect_waking(paths, global.timeout_ms, &extra) {
+                Ok(stream) => match request_raw(&stream, "ping", json!({}), global.timeout_ms) {
+                    Ok(resp) => {
+                        let pid = resp.pointer("/data/pid").cloned().unwrap_or(Value::Null);
+                        print_result(
+                            global,
+                            &ok_envelope(json!({"running": true, "started": true, "pid": pid})),
+                        )
+                    }
+                    Err(e) => print_client_error(global, &e),
+                },
+                Err(e) => print_client_error(global, &e),
+            }
+        }
+        "stop" => match daemon_request(paths, global, "daemon.shutdown", json!({}), false, &[]) {
+            Ok(resp) => {
+                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    print_result(global, &ok_envelope(json!({"stopped": true})))
+                } else {
+                    print_result(global, &resp)
+                }
+            }
+            Err(_) => {
+                // Not running is a successful stop from the caller's view.
+                print_result(
+                    global,
+                    &ok_envelope(json!({"stopped": false, "running": false})),
+                )
+            }
+        },
+        "status" => match daemon_request(paths, global, "daemon.info", json!({}), false, &[]) {
+            Ok(resp) => {
+                if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let mut data = resp.get("data").cloned().unwrap_or(Value::Null);
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("running".to_string(), json!(true));
+                    }
+                    print_result(global, &ok_envelope(data))
+                } else {
+                    print_result(global, &resp)
+                }
+            }
+            Err(_) => print_result(global, &ok_envelope(json!({"running": false, "pid": null}))),
+        },
+        "pid" => match daemon_request(paths, global, "ping", json!({}), false, &[]) {
+            Ok(resp) => {
+                let pid = resp.pointer("/data/pid").cloned().unwrap_or(Value::Null);
+                print_result(global, &ok_envelope(json!({"pid": pid})))
+            }
+            Err(_) => print_result(global, &ok_envelope(json!({"pid": null}))),
+        },
+        _ => usage_err(
+            global,
+            &format!("unknown daemon subcommand: {sub} (start|stop|status|pid)"),
+        ),
+    }
+}
+
+fn run_queue(global: &Global, paths: &Paths, args: &[String]) -> i32 {
+    let sub = match args.first() {
+        Some(s) => s.as_str(),
+        None => {
+            return usage_err(
+                global,
+                "queue requires a subcommand (ls|add|rm|mv|clear|shuffle|repeat|save)",
+            )
+        }
+    };
+    match sub {
+        "ls" => {
+            let limit = global.limit.unwrap_or(50);
+            run_simple(global, paths, "queue.ls", json!({"limit": limit}))
+        }
+        "add" => {
+            let input = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "queue add requires <url|id|path>"),
+            };
+            let next = args.iter().any(|a| a == "--next");
+            run_simple(
+                global,
+                paths,
+                "queue.add",
+                json!({"input": input, "next": next}),
+            )
+        }
+        "rm" => {
+            let sel = match args.get(1).and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(global, "queue rm requires a numeric item_id"),
+            };
+            run_simple(global, paths, "queue.rm", json!({"item_id": sel}))
+        }
+        "mv" => {
+            let from = match args.get(1).and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(global, "queue mv requires <from> <to>"),
+            };
+            let to = match args.get(2).and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(global, "queue mv requires <from> <to>"),
+            };
+            run_simple(global, paths, "queue.mv", json!({"from": from, "to": to}))
+        }
+        "clear" => {
+            let played = args.iter().any(|a| a == "--played");
+            run_simple(global, paths, "queue.clear", json!({"played": played}))
+        }
+        "shuffle" => {
+            let mode = args.get(1).cloned().unwrap_or_else(|| "toggle".to_string());
+            if mode != "on" && mode != "off" && mode != "toggle" {
+                return usage_err(global, "queue shuffle requires on|off|toggle");
+            }
+            run_simple(global, paths, "queue.shuffle", json!({"mode": mode}))
+        }
+        "repeat" => {
+            let mode = match args.get(1).map(|s| s.as_str()) {
+                Some("off") | Some("one") | Some("all") => args[1].clone(),
+                _ => return usage_err(global, "queue repeat requires off|one|all"),
+            };
+            run_simple(global, paths, "queue.repeat", json!({"mode": mode}))
+        }
+        "save" => {
+            // Name may contain spaces if quoted by the shell; join the rest.
+            let name = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if name.is_empty() {
+                return usage_err(global, "queue save requires a playlist name");
+            }
+            run_simple(global, paths, "queue.save", json!({"name": name}))
+        }
+        _ => usage_err(global, &format!("unknown queue subcommand: {sub}")),
+    }
+}
+
+fn run_playlist(global: &Global, paths: &Paths, args: &[String]) -> i32 {
+    let sub = match args.first() {
+        Some(s) => s.as_str(),
+        None => {
+            return usage_err(
+                global,
+                "playlist requires a subcommand (ls|show|create|add|rm-item|rename|delete)",
+            )
+        }
+    };
+    match sub {
+        "ls" => run_simple(global, paths, "playlist.ls", json!({})),
+        "show" => {
+            let sel = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist show requires <id|name>"),
+            };
+            let limit = global.limit.unwrap_or(200);
+            run_simple(
+                global,
+                paths,
+                "playlist.show",
+                json!({"playlist": sel, "limit": limit}),
+            )
+        }
+        "create" => {
+            let name = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if name.is_empty() {
+                return usage_err(global, "playlist create requires a name");
+            }
+            run_simple(global, paths, "playlist.create", json!({"name": name}))
+        }
+        "add" => {
+            let pl = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist add requires <playlist> <url|id|path>"),
+            };
+            let input = match args.get(2) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist add requires <playlist> <url|id|path>"),
+            };
+            run_simple(
+                global,
+                paths,
+                "playlist.add",
+                json!({"playlist": pl, "input": input}),
+            )
+        }
+        "rm-item" => {
+            let pl = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist rm-item requires <playlist> <index>"),
+            };
+            let idx = match args.get(2).and_then(|s| s.parse::<i64>().ok()) {
+                Some(v) => v,
+                None => return usage_err(global, "playlist rm-item requires a numeric index"),
+            };
+            run_simple(
+                global,
+                paths,
+                "playlist.rm-item",
+                json!({"playlist": pl, "index": idx}),
+            )
+        }
+        "rename" => {
+            let pl = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist rename requires <playlist> <new_name>"),
+            };
+            let new_name = args[2..]
+                .iter()
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if new_name.is_empty() {
+                return usage_err(global, "playlist rename requires <playlist> <new_name>");
+            }
+            run_simple(
+                global,
+                paths,
+                "playlist.rename",
+                json!({"playlist": pl, "new_name": new_name}),
+            )
+        }
+        "delete" => {
+            let pl = match args.get(1) {
+                Some(s) => s.clone(),
+                None => return usage_err(global, "playlist delete requires <playlist>"),
+            };
+            // --confirm may be bare or followed by a token.
+            let mut confirm: Option<Value> = None;
+            let mut idx = 0;
+            while idx < args.len() {
+                if args[idx] == "--confirm" {
+                    if idx + 1 < args.len() && !args[idx + 1].starts_with("--") {
+                        confirm = Some(json!(args[idx + 1].clone()));
+                    } else {
+                        confirm = Some(json!(true));
+                    }
+                    break;
+                }
+                idx += 1;
+            }
+            let params = match confirm {
+                Some(c) => json!({"playlist": pl, "confirm": c}),
+                None => json!({"playlist": pl}),
+            };
+            run_simple(global, paths, "playlist.delete", params)
+        }
+        _ => usage_err(global, &format!("unknown playlist subcommand: {sub}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_filtering_keeps_only_listed() {
+        let data = json!({"state": "playing", "volume": 80, "secret": "x"});
+        let out = apply_fields(data, &["state".to_string(), "volume".to_string()]);
+        assert_eq!(out.get("state").unwrap(), "playing");
+        assert!(out.get("secret").is_none());
+    }
+
+    #[test]
+    fn exit_codes_map() {
+        assert_eq!(exit_code_for("invalid_argument"), EXIT_USAGE);
+        assert_eq!(exit_code_for("confirmation_required"), EXIT_CONFIRM);
+        assert_eq!(exit_code_for("not_found"), EXIT_NOT_FOUND);
+        assert_eq!(exit_code_for("auth_expired"), EXIT_AUTH);
+        assert_eq!(exit_code_for("missing_binary"), EXIT_RUNTIME);
+    }
+
+    #[test]
+    fn agent_help_is_json_object() {
+        let h = agent_help();
+        assert!(h.get("commands").unwrap().as_array().unwrap().len() >= 20);
+    }
+}
