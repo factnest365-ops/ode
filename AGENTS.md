@@ -1,0 +1,41 @@
+# Deck — Repo Operating Contract (`AGENTS.md`)
+
+Local-only, macOS-first, **agent-first music client** written in Rust.
+Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-plan.md`.)
+
+## Hard Product & Technical Invariants
+1. **One tiny native Rust binary** (`deck`):
+   - `deckd` wake-on-demand daemon (auto-starts on first CLI/API/UI call, idle auto-exit).
+   - `deck <cmd> --json` CLI + Unix socket (`0600`) + NDJSON events (`deck events --json`) + opt-in localhost HTTP/1.1 API.
+   - `deck` / `deck ui` attachable `ratatui` TUI (socket-only client; zero direct DB/mpv ownership).
+2. **NO MCP.** Do not add `deck mcp` or any MCP server.
+3. **NO `tokio`, NO Electron/WebView/Node/Python, NO `ffmpeg` sidecar, NO external plugin host.** Use `std::thread` + `std::sync::mpsc` + one single-threaded reducer loop (`app.rs`).
+4. **NO taste subsystem in v1** (deferred to v2): no taste-learning engine, no taste profiles, no behavioral scoring/re-ranking, no rule DSL, no taste interviews, no `taste_*` tables.
+5. **YouTube Music is primary** (direct InnerTube HTTP via `ureq` + `rustls`, `yt-dlp -f bestaudio -g --no-playlist` strictly on-demand and reaped immediately).
+6. **Spotify is public playlist import ONLY** (no login, no Premium, no Spotify playback, no Spotify recommendations). Match onto YT Music official audio (`MUSIC_VIDEO_TYPE_ATV`).
+7. **Account safety:** Cookie-auth reads are rate-limited (`<= 1 req/s` + jitter + backoff + circuit breaker) and cached in SQLite (`yt_sync_cache`). Real YT Music writes are single-action only and MUST fail with exit code `4` unless confirmed via `--propose` -> `--confirm <token>`. Never print/log cookie headers or values.
+8. **Strict memory budget (hard gate every phase, measured on macOS via `ps`/`footprint`):**
+   - `deckd` idle <= 12 MB, playing (500-track queue) <= 18 MB
+   - `mpv` audio-only (capped demuxer) <= 30-45 MB
+   - `yt-dlp` idle = **0 MB** (reaped immediately)
+   - `deck ui` open = +3-6 MB (0 MB detached)
+   - Combined playing headless <= **60 MB**; UI open <= **68 MB**
+9. **Required `mpv` flags:** `--no-video --no-audio-display --demuxer-max-bytes=4MiB --demuxer-max-back-bytes=2MiB --cache-secs=20 --idle=yes`
+10. **Never persist expiring stream URLs.** Store canonical `source_url` / `video_id`; resolve at play time + prefetch at most 1 track ahead; retry once on 403/playback error.
+11. **Release profile:** `opt-level = "s"`, `lto = true`, `strip = true` (single binary).
+
+## CLI Envelope & Exit Codes
+- Success: `{"ok":true,"data":{...}}`
+- Error: `{"ok":false,"error":{"code":"...","message":"...","retryable":bool}}`
+- Global flags: `--json`, `--fields a,b,c`, `--limit <n>`, `--timeout <ms>`
+- Exit codes: `0` ok, `1` runtime error, `2` usage/bad args, `3` auth required/expired, `4` confirmation required, `5` not found.
+
+## Mandatory Boundaries
+- Stay strictly inside your assigned worktree and path lease.
+- Never touch `/Users/bhavy/firstmate/state/`, `data/`, or `config/`.
+- Never weaken test assertions, clippy rules, or RSS gates to fake green.
+- Verification commands before claiming done (once Cargo.toml exists):
+  - `cargo fmt --check`
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo test`
+  - Measure RSS with `ps -o pid=,rss=,vsz=,command=` and `footprint <pid>` for any runtime/playback change.

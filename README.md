@@ -1,8 +1,11 @@
 # Deck
 
-A personal terminal music client for macOS. One windowed TUI that plays YouTube Music, SoundCloud, Bandcamp, local files, and any URL from a single queue, keeps playing similar music when you stop choosing, looks alive through plugins and visualizers, and exposes its state to agents.
+Agent-first music client for macOS. One tiny native Rust binary (`deck`):
+- **`deckd`** — wake-on-demand daemon owning `mpv`, YouTube Music (InnerTube), on-demand `yt-dlp`, Spotify public playlist import, SQLite state, and the confirmation/audit gate.
+- **`deck <cmd> --json`** — sharp agent CLI + Unix socket (`0600`) + NDJSON event stream + opt-in localhost HTTP API (**no MCP**).
+- **`deck` / `deck ui`** — attachable, polished `ratatui` TUI (0 MB detached).
 
-Scope of record: `docs/scope.md`.
-Build plan: `docs/build-plan.md`.
+Canonical v1 spec: [docs/v1-spec.md](docs/v1-spec.md)  
+Repo operating contract: [AGENTS.md](AGENTS.md)
 
-Status: scope and build plan revised 2026-12-18 with plugins, maximalist UI, smart player, and agent control surface. Design direction in progress. No product code until approved.
+*(Earlier `docs/scope.md` and `docs/build-plan.md` are retained only as historical context and are superseded by `docs/v1-spec.md`.)*
