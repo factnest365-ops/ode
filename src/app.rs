@@ -286,10 +286,11 @@ impl AppState {
         self.crossfade_secs
     }
 
-    /// Prefetch rule from the spec: at most one track ahead, ~10 s before EOF.
+    /// Prefetch rule: at most one track ahead, ~30 s before EOF so even slow
+    /// networks finish yt-dlp + ffmpeg spawn with zero audible gap.
     pub fn should_prefetch(&self, position_secs: f64, duration_secs: Option<f64>) -> bool {
         match duration_secs {
-            Some(d) if d > 0.0 => d - position_secs <= 10.0,
+            Some(d) if d > 0.0 => d - position_secs <= 30.0,
             _ => false,
         }
     }

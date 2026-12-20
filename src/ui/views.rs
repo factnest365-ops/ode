@@ -111,6 +111,17 @@ fn render_transmitter(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    // Reserve a crisp 10-cell artwork slot on wide terminals (Kitty/Ghostty t=f).
+    let text_area = if area.width >= 110 && inner.height >= 5 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(12), Constraint::Min(10)])
+            .split(inner);
+        cols[1]
+    } else {
+        inner
+    };
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -119,7 +130,7 @@ fn render_transmitter(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
             Constraint::Length(1),
             Constraint::Min(0),
         ])
-        .split(inner);
+        .split(text_area);
 
     let (track_line, context_line, source_label) = match &state.current {
         Some(item) => {

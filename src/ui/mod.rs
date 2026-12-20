@@ -4,6 +4,7 @@
 //! playing uninterrupted at 0 MB UI overhead.
 
 pub mod client;
+pub mod kitty_art;
 pub mod state;
 pub mod theme;
 pub mod views;
@@ -48,6 +49,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     refresh_lyrics(&mut state, &client);
     let rx = client.subscribe_events();
     let mode = ColorMode::detect();
+    let use_kitty_art = kitty_art::supports_kitty_graphics();
+    let cache_dir = paths.cache_dir.clone();
+    let mut last_art_url: Option<String> = None;
+    let mut pending_art: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> = None;
 
     enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
@@ -73,9 +78,56 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 }
             }
             let theme = Theme::build(state.theme_kind, mode);
+            let mut drew_size = (0u16, 0u16);
             terminal
-                .draw(|f| render(f, &state, &theme))
+                .draw(|f| {
+                    let a = f.area();
+                    drew_size = (a.width, a.height);
+                    render(f, &state, &theme);
+                })
                 .map_err(|e| format!("draw error: {e}"))?;
+
+            if use_kitty_art && drew_size.0 >= 110 && drew_size.1 >= 30 {
+                let cur_url = state
+                    .current
+                    .as_ref()
+                    .and_then(|c| c.track.artwork_url.clone());
+                if cur_url != last_art_url {
+                    last_art_url = cur_url.clone();
+                    pending_art = None;
+                    if let Some(u) = cur_url {
+                        let (atx, arx) = std::sync::mpsc::channel();
+                        let cd = cache_dir.clone();
+                        std::thread::spawn(move || {
+                            let _ = atx.send(kitty_art::ensure_art_png(&cd, &u).ok());
+                        });
+                        pending_art = Some(arx);
+                    } else {
+                        kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
+                    }
+                }
+                if let Some(arx) = &pending_art {
+                    if let Ok(opt_path) = arx.try_recv() {
+                        pending_art = None;
+                        if let Some(p) = opt_path {
+                            let row = if state.pending_proposals.is_empty() {
+                                2
+                            } else {
+                                5
+                            };
+                            kitty_art::emit_kitty_art(
+                                terminal.backend_mut(),
+                                &p,
+                                3,
+                                row,
+                                10,
+                                5,
+                                777,
+                            );
+                        }
+                    }
+                }
+            }
 
             if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
                 if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
@@ -88,6 +140,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
         Ok(())
     })();
 
+    if use_kitty_art {
+        kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();

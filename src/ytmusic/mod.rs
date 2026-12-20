@@ -16,7 +16,7 @@ use crate::types::Track;
 use auth::{AuthState, CookieAuth, YT_MUSIC_ORIGIN};
 use parse::{
     is_signin_required, parse_album_browse, parse_artist_browse, parse_lyrics,
-    parse_mood_category_playlists, parse_moods_index, parse_player_stream_url,
+    parse_mood_category_playlists, parse_moods_index,
     parse_playlist_browse, parse_radio_next, parse_related_tracks, parse_responsive_item,
     parse_search, parse_watch_tabs, AlbumPage, ArtistPage, LyricsResult, MoodCategory,
     PlaylistPage, SearchItem, SearchPage,
@@ -346,22 +346,26 @@ impl InnerTubeClient {
             }
             match req.send_json(body.clone()) {
                 Ok(resp) => {
-                    let val: Value = resp
-                        .into_json()
-                        .map_err(|e| YtError::Parse(e.to_string()))?;
-                    if is_signin_required(&val) {
-                        if use_auth {
-                            self.record_auth_failure();
+                    let parsed = {
+                        let val: Value = resp
+                            .into_json()
+                            .map_err(|e| YtError::Parse(e.to_string()))?;
+                        if is_signin_required(&val) {
+                            if use_auth {
+                                self.record_auth_failure();
+                            }
+                            return Err(YtError::AuthRequired(
+                                "YouTube Music sign-in required (cookies missing or expired)"
+                                    .to_string(),
+                            ));
                         }
-                        return Err(YtError::AuthRequired(
-                            "YouTube Music sign-in required (cookies missing or expired)"
-                                .to_string(),
-                        ));
-                    }
-                    if use_auth {
-                        self.limiter.lock().unwrap().auth_failures = 0;
-                    }
-                    return Ok(val);
+                        if use_auth {
+                            self.limiter.lock().unwrap().auth_failures = 0;
+                        }
+                        val
+                    };
+                    release_unused_heap();
+                    return Ok(parsed);
                 }
                 Err(ureq::Error::Status(status, resp)) => {
                     let text = resp.into_string().unwrap_or_default();
@@ -607,23 +611,14 @@ impl InnerTubeClient {
         Ok((seed_id, tracks))
     }
 
-    /// Fast-path transient stream URL lookup: checks RAM-only TTL cache first,
-    /// then probes InnerTube `player` (~150-400 ms, 0 MB spike). Returns `None`
-    /// cleanly when ciphered so callers fall back to `yt-dlp`.
+    /// Fast-path transient stream URL lookup: checks RAM-only 6 h TTL cache.
+    /// Live probe on 2026-12-20 confirmed unauth `player` returns UNPLAYABLE /
+    /// LOGIN_REQUIRED / 403 across WEB_REMIX, ANDROID_VR, and TVHTML5, so we
+    /// skip the wasted +300 ms HTTP round-trip and fall straight back to yt-dlp.
     pub fn resolve_stream_fast(&self, video_id: &str) -> Option<(String, Option<i64>)> {
-        if let Some(cached) = self.url_cache.lock().unwrap().get(video_id) {
-            let exp = url_cache::parse_expire_param(&cached);
-            return Some((cached, exp));
-        }
-        let val = self
-            .post_json("player", json!({ "videoId": video_id }), false)
-            .ok()?;
-        let (url, exp) = parse_player_stream_url(&val)?;
-        self.url_cache
-            .lock()
-            .unwrap()
-            .insert(video_id, url.clone(), exp);
-        Some((url, exp))
+        let cached = self.url_cache.lock().unwrap().get(video_id)?;
+        let exp = url_cache::parse_expire_param(&cached);
+        Some((cached, exp))
     }
 
     pub fn cache_stream_url(&self, video_id: &str, url: String) {
@@ -635,6 +630,21 @@ impl InnerTubeClient {
         self.url_cache.lock().unwrap().remove(video_id);
     }
 }
+
+/// Hint macOS libmalloc to release freed 1-3 MB InnerTube JSON pages right away
+/// so `deckd` stays lean even after heavy search/radio sessions.
+#[cfg(target_os = "macos")]
+pub fn release_unused_heap() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn release_unused_heap() {}
 
 pub fn normalize_playlist_browse_id(id: &str) -> String {
     let trimmed = id.trim();
