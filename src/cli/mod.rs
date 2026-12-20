@@ -236,6 +236,7 @@ fn request_raw(
     timeout_ms: u64,
 ) -> Result<Value, ClientError> {
     let read_timeout = Duration::from_millis(timeout_ms.max(30_000));
+    stream.set_nonblocking(false).ok();
     stream.set_read_timeout(Some(read_timeout)).ok();
     let mut writer = BufWriter::new(
         stream
@@ -349,18 +350,24 @@ fn parse_relative_or_abs(tok: &str) -> Option<Value> {
 }
 
 fn human_help() -> String {
-    "deck - agent-first music client (Phase 1 spine)\n\
+    "deck - agent-first music client (v1)\n\
      \n\
+     deck | deck ui                                    attach ratatui TUI (0 MB detached)\n\
      deck play [<url|video_id|path>] [--json]\n\
      deck pause|resume|toggle|stop|next|prev\n\
-     deck seek <sec|+10|-10>\n\
-     deck volume <0-100|+5|-5> | speed <0.5-2.0> | eq <preset|off|list>\n\
-     deck normalize <on|off> | crossfade <0-12> | sleep <minutes|off>\n\
+     deck seek <sec|+10|-10> | volume <0-100|+5|-5> | speed <0.5-2.0>\n\
+     deck eq <flat|bass|vocal|bright|night|off|list> | normalize <on|off> | crossfade <0-12> | sleep <min|off>\n\
      deck queue ls|add|rm|mv|clear|shuffle|repeat|save\n\
+     deck search \"<query>\" [--type song|album|artist|playlist|all] [--limit 20]\n\
+     deck browse playlist|album|artist|moods <id|url>\n\
+     deck radio [<id|url|current>] [--replace] [--count 25] | related [<id|current>]\n\
+     deck mood \"<vibe>\" [--seed <id>] [--count 25]\n\
+     deck lyrics [<id|current>] | context | history [--limit 50]\n\
      deck playlist ls|show|create|add|rm-item|rename|delete\n\
-     deck history [--limit 50] | status | events\n\
-     deck daemon [start|stop|status|pid]\n\
-     deck help --agent   (machine-readable schema)\n"
+     deck import spotify <url|uri> [--save-as <name>] [--auto-accept]\n\
+     deck yt status|sync|likes|history|playlists|like|unlike|playlist|apply|reject\n\
+     deck proposals ls | audit [--limit 50] | undo [--last|<id>] | local scan <path>\n\
+     deck daemon [start|stop|status|pid] | status | events | help --agent\n"
         .to_string()
 }
 
@@ -404,7 +411,23 @@ fn agent_help() -> Value {
             {"name": "playlist add", "args": "<playlist> <url|id|path>", "returns": {"playlist_id": "int", "track": "track"}},
             {"name": "playlist rm-item", "args": "<playlist> <index 1-based>", "returns": {"removed": "bool"}},
             {"name": "playlist rename", "args": "<playlist> <new_name>", "returns": {"id": "int", "name": "string"}},
-            {"name": "playlist delete", "args": "<playlist>", "flags": ["--confirm [token]"], "returns": {"deleted": "bool"}, "note": "non-empty playlists require --confirm (exit 4 without it; a proposal token is issued)"}
+            {"name": "playlist delete", "args": "<playlist>", "flags": ["--confirm [token]"], "returns": {"deleted": "bool"}, "note": "non-empty playlists require --confirm (exit 4 without it; a proposal token is issued)"},
+            {"name": "ui", "args": "", "returns": "attaches ratatui TUI over Unix socket (same as bare `deck`)"},
+            {"name": "search", "args": "<query>", "flags": ["--type <song|album|artist|playlist|all>", "--limit <n>"], "returns": {"items": "search items", "continuation": "string|null"}},
+            {"name": "browse", "args": "playlist|album|artist|moods <id|url>", "flags": ["--page-token <tok>", "--category <params>"], "returns": "browse page"},
+            {"name": "radio", "args": "[<id|url|current>]", "flags": ["--append|--replace", "--count <n>"], "returns": {"seed": "string", "added": "int"}},
+            {"name": "related", "args": "[<id|url|current>]", "flags": ["--limit <n>"], "returns": {"seed": "string", "items": "tracks"}},
+            {"name": "mood", "args": "<vibe>", "flags": ["--seed <id>", "--count <n>"], "returns": {"vibe": "string", "seed": "string", "added": "int"}},
+            {"name": "lyrics", "args": "[<id|url|current>]", "returns": {"synced_lrc": "string|null", "plain_text": "string|null", "cached": "bool"}},
+            {"name": "context", "args": "", "returns": {"track": "track", "origin": "string", "local_play_count": "int"}},
+            {"name": "import spotify", "args": "<url|uri>", "flags": ["--save-as <name>", "--auto-accept"], "returns": {"matched": "list", "low_confidence": "list", "unmatched": "list", "truncated": "bool"}},
+            {"name": "yt status|sync|likes|history|playlists", "flags": ["--scope likes|history|playlists|all", "--limit <n>"], "returns": "mirror/status"},
+            {"name": "yt like|unlike|playlist", "flags": ["--propose"], "returns": "exit 4 with proposal token (single-action gated writes)"},
+            {"name": "yt apply|reject", "args": "--confirm <token> | <token>", "returns": "applied/rejected"},
+            {"name": "proposals ls", "flags": ["--status <pending|applied|rejected|expired>"], "returns": {"items": "proposals"}},
+            {"name": "audit", "flags": ["--limit <n>"], "returns": {"items": "audit entries"}},
+            {"name": "undo", "args": "[--last|<id>]", "returns": {"undone_audit_id": "int"}},
+            {"name": "local scan", "args": "<path>", "flags": ["--limit <n>"], "returns": {"count": "int", "items": "tracks"}}
         ]
     })
 }
@@ -420,10 +443,16 @@ pub fn run(args: &[String]) -> i32 {
     if rest.is_empty() {
         if global.json {
             println!("{}", ok_envelope(agent_help()));
-        } else {
-            print!("{}", human_help());
+            return EXIT_OK;
         }
-        return EXIT_OK;
+        // Bare `deck` attaches the beautiful ratatui TUI (waking deckd first).
+        if let Err(e) = connect_waking(&paths, global.timeout_ms, &[]) {
+            return print_client_error(&global, &e);
+        }
+        return match crate::ui::run_tui(&paths) {
+            Ok(()) => EXIT_OK,
+            Err(msg) => print_client_error(&global, &ClientError::new("runtime_error", msg, false)),
+        };
     }
 
     let cmd = rest[0].as_str();
@@ -439,15 +468,15 @@ pub fn run(args: &[String]) -> i32 {
             EXIT_OK
         }
         "ui" => {
-            // TUI lands in Phase 5; the spine reports this honestly.
-            print_client_error(
-                &global,
-                &ClientError::new(
-                    "not_implemented",
-                    "deck ui (TUI) is not built yet (Phase 5)".to_string(),
-                    false,
-                ),
-            )
+            if let Err(e) = connect_waking(&paths, global.timeout_ms, &[]) {
+                return print_client_error(&global, &e);
+            }
+            match crate::ui::run_tui(&paths) {
+                Ok(()) => EXIT_OK,
+                Err(msg) => {
+                    print_client_error(&global, &ClientError::new("runtime_error", msg, false))
+                }
+            }
         }
         "daemon" => run_daemon(&global, &paths, &cmd_args),
         "events" => run_events(&global, &paths),
@@ -571,9 +600,253 @@ pub fn run(args: &[String]) -> i32 {
             run_simple(&global, &paths, "history", json!({"limit": limit}))
         }
         "playlist" => run_playlist(&global, &paths, &cmd_args),
+        "search" => {
+            let query = match cmd_args.first() {
+                Some(q) => q.clone(),
+                None => return usage_err(&global, "search requires <query>"),
+            };
+            let filter = flag_value(&cmd_args, "--type").unwrap_or_else(|| "song".to_string());
+            let limit = global.limit.unwrap_or(20);
+            run_simple(
+                &global,
+                &paths,
+                "search",
+                json!({"query": query, "type": filter, "limit": limit}),
+            )
+        }
+        "browse" => {
+            let sub = cmd_args.first().map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "playlist" => {
+                    let id = cmd_args.get(1).cloned().unwrap_or_default();
+                    let tok = flag_value(&cmd_args, "--page-token");
+                    run_simple(
+                        &global,
+                        &paths,
+                        "browse.playlist",
+                        json!({"id": id, "page_token": tok}),
+                    )
+                }
+                "album" => {
+                    let id = cmd_args.get(1).cloned().unwrap_or_default();
+                    run_simple(&global, &paths, "browse.album", json!({"id": id}))
+                }
+                "artist" => {
+                    let id = cmd_args.get(1).cloned().unwrap_or_default();
+                    run_simple(&global, &paths, "browse.artist", json!({"id": id}))
+                }
+                "moods" => {
+                    let cat = flag_value(&cmd_args, "--category");
+                    run_simple(&global, &paths, "browse.moods", json!({"category": cat}))
+                }
+                _ => usage_err(&global, "browse requires playlist|album|artist|moods <id>"),
+            }
+        }
+        "radio" => {
+            let id = cmd_args.iter().find(|a| !a.starts_with("--")).cloned();
+            let replace = cmd_args.iter().any(|a| a == "--replace");
+            let count = flag_value(&cmd_args, "--count")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(25);
+            run_simple(
+                &global,
+                &paths,
+                "radio",
+                json!({"id": id, "replace": replace, "count": count}),
+            )
+        }
+        "related" => {
+            let id = cmd_args.iter().find(|a| !a.starts_with("--")).cloned();
+            let limit = global.limit.unwrap_or(20);
+            run_simple(
+                &global,
+                &paths,
+                "related",
+                json!({"id": id, "limit": limit}),
+            )
+        }
+        "mood" => {
+            let vibe = match cmd_args.first() {
+                Some(v) => v.clone(),
+                None => return usage_err(&global, "mood requires <vibe>"),
+            };
+            let seed = flag_value(&cmd_args, "--seed");
+            let count = flag_value(&cmd_args, "--count")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(25);
+            run_simple(
+                &global,
+                &paths,
+                "mood",
+                json!({"vibe": vibe, "seed": seed, "count": count}),
+            )
+        }
+        "lyrics" => {
+            let id = cmd_args.iter().find(|a| !a.starts_with("--")).cloned();
+            run_simple(&global, &paths, "lyrics", json!({"id": id}))
+        }
+        "context" => run_simple(&global, &paths, "context", json!({})),
+        "import" => {
+            if cmd_args.first().map(|s| s.as_str()) != Some("spotify") {
+                return usage_err(&global, "import requires 'spotify <url|uri>'");
+            }
+            let url = match cmd_args.get(1) {
+                Some(u) => u.clone(),
+                None => return usage_err(&global, "import spotify requires <url|uri>"),
+            };
+            let save_as = flag_value(&cmd_args, "--save-as");
+            let auto_accept = cmd_args.iter().any(|a| a == "--auto-accept");
+            let mut sp_global = global.clone();
+            sp_global.timeout_ms = sp_global.timeout_ms.max(120_000);
+            run_simple(
+                &sp_global,
+                &paths,
+                "import.spotify",
+                json!({"url": url, "save_as": save_as, "auto_accept": auto_accept}),
+            )
+        }
+        "local" => {
+            if cmd_args.first().map(|s| s.as_str()) != Some("scan") {
+                return usage_err(&global, "local requires 'scan <path>'");
+            }
+            let path = match cmd_args.get(1) {
+                Some(p) => p.clone(),
+                None => return usage_err(&global, "local scan requires <path>"),
+            };
+            let limit = global.limit.unwrap_or(500);
+            run_simple(
+                &global,
+                &paths,
+                "local.scan",
+                json!({"path": path, "limit": limit}),
+            )
+        }
+        "yt" => run_yt(&global, &paths, &cmd_args),
+        "proposals" => {
+            let status = flag_value(&cmd_args, "--status");
+            let limit = global.limit.unwrap_or(50);
+            run_simple(
+                &global,
+                &paths,
+                "proposals.ls",
+                json!({"status": status, "limit": limit}),
+            )
+        }
+        "audit" => {
+            let limit = global.limit.unwrap_or(50);
+            run_simple(&global, &paths, "audit", json!({"limit": limit}))
+        }
+        "undo" => {
+            let id = cmd_args
+                .iter()
+                .find(|a| *a != "--last" && !a.starts_with("--"))
+                .and_then(|s| s.parse::<i64>().ok());
+            run_simple(&global, &paths, "undo", json!({"id": id}))
+        }
         _ => usage_err(
             &global,
             &format!("unknown command: {cmd} (try `deck help --agent`)"),
+        ),
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return Some(args[i + 1].clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn run_yt(global: &Global, paths: &Paths, args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let limit = global.limit.unwrap_or(50);
+    match sub {
+        "status" => run_simple(global, paths, "yt.status", json!({})),
+        "sync" => {
+            let scope = flag_value(args, "--scope").unwrap_or_else(|| "all".to_string());
+            run_simple(global, paths, "yt.sync", json!({"scope": scope}))
+        }
+        "likes" => run_simple(global, paths, "yt.likes", json!({"limit": limit})),
+        "history" => run_simple(global, paths, "yt.history", json!({"limit": limit})),
+        "playlists" => run_simple(global, paths, "yt.playlists", json!({"limit": limit})),
+        "like" => {
+            let vid = match args.get(1) {
+                Some(v) => v.clone(),
+                None => return usage_err(global, "yt like requires <video_id>"),
+            };
+            run_simple(
+                global,
+                paths,
+                "yt.propose",
+                json!({"action": "yt_like", "target": {"video_id": vid}, "reason": "yt like"}),
+            )
+        }
+        "unlike" => {
+            let vid = match args.get(1) {
+                Some(v) => v.clone(),
+                None => return usage_err(global, "yt unlike requires <video_id>"),
+            };
+            run_simple(
+                global,
+                paths,
+                "yt.propose",
+                json!({"action": "yt_unlike", "target": {"video_id": vid}, "reason": "yt unlike"}),
+            )
+        }
+        "playlist" => match args.get(1).map(|s| s.as_str()) {
+            Some("create") => {
+                let title = args.get(2).cloned().unwrap_or_default();
+                let desc = flag_value(args, "--desc");
+                run_simple(
+                    global,
+                    paths,
+                    "yt.propose",
+                    json!({"action": "yt_playlist_create", "target": {"title": title, "description": desc}, "reason": "yt playlist create"}),
+                )
+            }
+            Some("add") => {
+                let pid = args.get(2).cloned().unwrap_or_default();
+                let vid = args.get(3).cloned().unwrap_or_default();
+                run_simple(
+                    global,
+                    paths,
+                    "yt.propose",
+                    json!({"action": "yt_playlist_add", "target": {"playlist_id": pid, "video_id": vid}, "reason": "yt playlist add"}),
+                )
+            }
+            Some("rm") => {
+                let pid = args.get(2).cloned().unwrap_or_default();
+                let sid = args.get(3).cloned().unwrap_or_default();
+                run_simple(
+                    global,
+                    paths,
+                    "yt.propose",
+                    json!({"action": "yt_playlist_rm", "target": {"playlist_id": pid, "set_video_id": sid}, "reason": "yt playlist rm"}),
+                )
+            }
+            _ => usage_err(global, "yt playlist requires create|add|rm"),
+        },
+        "apply" => {
+            let tok = match flag_value(args, "--confirm") {
+                Some(t) => t,
+                None => return usage_err(global, "yt apply requires --confirm <token>"),
+            };
+            run_simple(global, paths, "yt.apply", json!({"token": tok}))
+        }
+        "reject" => {
+            let tok = match args.get(1) {
+                Some(t) => t.clone(),
+                None => return usage_err(global, "yt reject requires <token>"),
+            };
+            run_simple(global, paths, "yt.reject", json!({"token": tok}))
+        }
+        _ => usage_err(
+            global,
+            "yt requires status|sync|likes|history|playlists|like|unlike|playlist|apply|reject",
         ),
     }
 }

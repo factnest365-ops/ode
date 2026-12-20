@@ -131,6 +131,10 @@ struct Reducer {
     prefetched_for: Option<i64>,
     last_progress: Instant,
     proposal_counter: u64,
+    yt: crate::ytmusic::InnerTubeClient,
+    active_radio_seed: Option<String>,
+    active_mood: Option<String>,
+    now_playing: crate::media::NowPlayingBridge,
 }
 
 impl Reducer {
@@ -205,6 +209,8 @@ impl Reducer {
             "decoder_pids": self.backend.child_pids(),
             "audio_sink": std::env::var("DECK_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string()),
             "subscribers": self.hub.subscriber_count(),
+            "active_radio_seed": self.active_radio_seed,
+            "active_mood": self.active_mood,
         })
     }
 
@@ -238,8 +244,16 @@ impl Reducer {
             }
             Ok(path)
         } else {
+            let video_id = item.track.source_id.clone();
+            // Fast path: RAM-only TTL cache + InnerTube player probe (~150-400 ms, 0 MB spike).
+            if let Some((url, _)) = self.yt.resolve_stream_fast(&video_id) {
+                return Ok(url);
+            }
+            // Fallback: on-demand yt-dlp with Phase 0 flags (reaped immediately).
             let canonical = item.track.source_url.clone();
-            resolve_stream_url(&canonical).map_err(Fail::from_resolve)
+            let url = resolve_stream_url(&canonical).map_err(Fail::from_resolve)?;
+            self.yt.cache_stream_url(&video_id, url.clone());
+            Ok(url)
         }
     }
 
@@ -266,6 +280,14 @@ impl Reducer {
         self.app.position_secs = pos;
         self.pending_next = None;
         self.prefetched_for = None;
+        self.now_playing.update_metadata(
+            &item.track.title,
+            item.track.artist.as_deref(),
+            item.track.album.as_deref(),
+            item.track.duration_secs.map(|d| d.max(0) as u64),
+            item.track.artwork_url.as_deref(),
+        );
+        self.now_playing.update_playback(true, Some(pos));
         self.start_history();
         self.persist();
         self.emit(
@@ -561,7 +583,51 @@ impl Reducer {
 
     fn handle(&mut self, method: &str, params: &Value) -> (Value, bool) {
         let mut shutdown_after = false;
-        let resp: Value = match method {
+        let actor = params
+            .get("actor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agent");
+        let is_human = actor == "human";
+        if is_human
+            && matches!(
+                method,
+                "play"
+                    | "pause"
+                    | "resume"
+                    | "toggle"
+                    | "stop"
+                    | "next"
+                    | "prev"
+                    | "seek"
+                    | "queue.rm"
+                    | "queue_rm"
+                    | "queue.mv"
+                    | "queue_mv"
+                    | "queue.clear"
+                    | "queue_clear"
+            )
+        {
+            self.emit(
+                "human_override",
+                json!({ "method": method, "actor": actor }),
+            );
+        }
+        let norm_method = match method {
+            "queue_ls" => "queue.ls",
+            "queue_add" => "queue.add",
+            "queue_rm" => "queue.rm",
+            "queue_mv" => "queue.mv",
+            "queue_clear" => "queue.clear",
+            "queue_shuffle" => "queue.shuffle",
+            "queue_repeat" => "queue.repeat",
+            "queue_save" => "queue.save",
+            "yt_apply" => "yt.apply",
+            "yt_reject" => "yt.reject",
+            "import_spotify" => "import.spotify",
+            "events" => "events.subscribe",
+            other => other,
+        };
+        let resp: Value = match norm_method {
             "ping" => ok(json!({"pid": std::process::id(), "version": env!("CARGO_PKG_VERSION")})),
             "daemon.info" => ok(self.status_data()),
             "daemon.shutdown" => {
@@ -1103,6 +1169,498 @@ impl Reducer {
                     Err(e) => err("runtime_error", &e.to_string(), true),
                 }
             }
+            "search" => {
+                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let filter_str = params
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("song");
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let filter = crate::ytmusic::SearchFilter::parse(filter_str)
+                    .unwrap_or(crate::ytmusic::SearchFilter::Song);
+                match self.yt.search(query, filter, limit) {
+                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "browse.playlist" => {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let tok = params.get("page_token").and_then(|v| v.as_str());
+                match self.yt.browse_playlist(id, tok) {
+                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "browse.album" => {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                match self.yt.browse_album(id) {
+                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "browse.artist" => {
+                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                match self.yt.browse_artist(id) {
+                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "browse.moods" => {
+                let cat = params.get("category").and_then(|v| v.as_str());
+                match self.yt.browse_moods(cat) {
+                    Ok(v) => ok(v),
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "radio" => {
+                let seed_in = params.get("id").and_then(|v| v.as_str());
+                let count = params.get("count").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+                let replace = params
+                    .get("replace")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let vid = match seed_in {
+                    Some(s) if s != "current" => extract_video_id(s),
+                    _ => self
+                        .app
+                        .current_item()
+                        .filter(|q| !q.track.is_local())
+                        .map(|q| q.track.source_id.clone()),
+                };
+                match vid {
+                    Some(seed_id) => match self.yt.radio(&seed_id, count) {
+                        Ok(tracks) => {
+                            if replace {
+                                self.app.clear(false);
+                            }
+                            let added = tracks.len();
+                            for t in tracks {
+                                let _ = self.db.upsert_track(&t);
+                                let mut item = self.app.add_item(t, "radio", false);
+                                item.origin_detail = Some(format!("seed:{seed_id}"));
+                            }
+                            self.active_radio_seed = Some(seed_id.clone());
+                            self.audit("radio", &format!("seed={seed_id} count={added}"));
+                            self.persist();
+                            self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                            ok(
+                                json!({"seed": seed_id, "added": added, "queue_len": self.app.queue.len()}),
+                            )
+                        }
+                        Err(e) => err(e.code(), &e.message(), e.retryable()),
+                    },
+                    None => err("not_found", "no seed video id available for radio", false),
+                }
+            }
+            "related" => {
+                let seed_in = params.get("id").and_then(|v| v.as_str());
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                let vid = match seed_in {
+                    Some(s) if s != "current" => extract_video_id(s),
+                    _ => self
+                        .app
+                        .current_item()
+                        .filter(|q| !q.track.is_local())
+                        .map(|q| q.track.source_id.clone()),
+                };
+                match vid {
+                    Some(v) => match self.yt.related(&v, limit) {
+                        Ok(tracks) => ok(json!({"seed": v, "items": tracks})),
+                        Err(e) => err(e.code(), &e.message(), e.retryable()),
+                    },
+                    None => err("not_found", "no seed video id available for related", false),
+                }
+            }
+            "mood" => {
+                let vibe = params.get("vibe").and_then(|v| v.as_str()).unwrap_or("");
+                let seed = params.get("seed").and_then(|v| v.as_str());
+                let count = params.get("count").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+                if vibe.trim().is_empty() {
+                    err("invalid_argument", "mood requires a vibe string", false)
+                } else {
+                    match self.yt.mood(vibe, seed, count) {
+                        Ok((seed_id, tracks)) => {
+                            let added = tracks.len();
+                            for t in tracks {
+                                let _ = self.db.upsert_track(&t);
+                                self.app.add_item(t, "radio", false);
+                            }
+                            self.active_mood = Some(vibe.to_string());
+                            self.active_radio_seed = Some(seed_id.clone());
+                            self.audit(
+                                "mood",
+                                &format!("vibe={vibe} seed={seed_id} count={added}"),
+                            );
+                            self.persist();
+                            self.emit("queue_updated", json!({"items": self.app.queue.len()}));
+                            ok(json!({"vibe": vibe, "seed": seed_id, "added": added}))
+                        }
+                        Err(e) => err(e.code(), &e.message(), e.retryable()),
+                    }
+                }
+            }
+            "lyrics" => {
+                let seed_in = params.get("id").and_then(|v| v.as_str());
+                let vid = match seed_in {
+                    Some(s) if s != "current" => extract_video_id(s),
+                    _ => self
+                        .app
+                        .current_item()
+                        .filter(|q| !q.track.is_local())
+                        .map(|q| q.track.source_id.clone()),
+                };
+                match vid {
+                    Some(v) => {
+                        let tid = format!("yt:{v}");
+                        if let Ok(Some(cached)) =
+                            crate::ytmusic::sync::read_cached_lyrics(self.db.conn(), &tid)
+                        {
+                            return (
+                                ok(
+                                    json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
+                                ),
+                                false,
+                            );
+                        }
+                        match self.yt.lyrics(&v) {
+                            Ok(lyr) => {
+                                let _ =
+                                    crate::ytmusic::sync::cache_lyrics(self.db.conn(), &tid, &lyr);
+                                ok(
+                                    json!({"video_id": v, "cached": false, "synced_lrc": lyr.synced_lrc, "plain_text": lyr.plain_text}),
+                                )
+                            }
+                            Err(e) => err(e.code(), &e.message(), e.retryable()),
+                        }
+                    }
+                    None => err("not_found", "no track video id available for lyrics", false),
+                }
+            }
+            "context" => {
+                let cur = self.app.current_item().cloned();
+                match cur {
+                    Some(item) => {
+                        let plays: i64 = self
+                            .db
+                            .conn()
+                            .query_row(
+                                "SELECT COUNT(*) FROM history WHERE track_id = ?1",
+                                rusqlite::params![item.track.id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        ok(json!({
+                            "track": Self::track_json(&item.track),
+                            "origin": item.origin,
+                            "origin_detail": item.origin_detail,
+                            "active_radio_seed": self.active_radio_seed,
+                            "active_mood": self.active_mood,
+                            "local_play_count": plays,
+                        }))
+                    }
+                    None => err("not_found", "no current track", false),
+                }
+            }
+            "import.spotify" => {
+                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let save_as = params.get("save_as").and_then(|v| v.as_str());
+                let auto_accept = params
+                    .get("auto_accept")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match crate::spotify::fetch_public_playlist(url) {
+                    Ok(pl) => {
+                        let report = crate::spotify::import_playlist(&pl, |q| {
+                            self.yt.search_songs(q, 5).unwrap_or_default()
+                        });
+                        let mut saved_id = None;
+                        if let Some(name) = save_as {
+                            if let Ok(pid) = self.db.create_playlist(name, "spotify_import") {
+                                for m in &report.matched {
+                                    let _ = self.db.playlist_add_track(pid, &m.track);
+                                }
+                                if auto_accept {
+                                    for m in &report.low_confidence {
+                                        let _ = self.db.playlist_add_track(pid, &m.track);
+                                    }
+                                }
+                                saved_id = Some(pid);
+                            }
+                        }
+                        self.audit(
+                            "import_spotify",
+                            &format!("{} matched={}", pl.title, report.matched.len()),
+                        );
+                        ok(json!({
+                            "playlist_title": report.playlist_title,
+                            "source_url": report.source_url,
+                            "truncated": report.truncated,
+                            "total_tracks": report.total_tracks,
+                            "matched": report.matched,
+                            "low_confidence": report.low_confidence,
+                            "unmatched": report.unmatched,
+                            "playlist_id": saved_id,
+                        }))
+                    }
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "local.scan" => {
+                let path_str = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+                let tracks =
+                    crate::library::local::scan_path(std::path::Path::new(path_str), limit);
+                ok(json!({"count": tracks.len(), "items": tracks}))
+            }
+            "yt.status" => {
+                let st = self.yt.status();
+                let last_sync = crate::ytmusic::sync::last_sync_time(self.db.conn())
+                    .ok()
+                    .flatten();
+                ok(json!({
+                    "auth_state": st.auth_state,
+                    "mode_warning": st.mode_warning,
+                    "auth_failures": st.auth_failures,
+                    "circuit_open": st.circuit_open,
+                    "url_cache_entries": st.url_cache_entries,
+                    "last_sync_at": last_sync,
+                }))
+            }
+            "yt.sync" => {
+                let scope_s = params
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all");
+                let scope = crate::ytmusic::sync::SyncScope::parse(scope_s)
+                    .unwrap_or(crate::ytmusic::sync::SyncScope::All);
+                match crate::ytmusic::sync::sync_account(&self.yt, self.db.conn(), scope) {
+                    Ok(rep) => {
+                        self.emit(
+                            "sync_complete",
+                            serde_json::to_value(&rep).unwrap_or(json!({})),
+                        );
+                        ok(serde_json::to_value(rep).unwrap_or(json!({})))
+                    }
+                    Err(e) => err(e.code(), &e.message(), e.retryable()),
+                }
+            }
+            "yt.likes" => {
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::ytmusic::sync::read_likes(self.db.conn(), limit) {
+                    Ok(items) => ok(json!({"items": items})),
+                    Err(e) => err(e.code(), &e.message(), false),
+                }
+            }
+            "yt.history" => {
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::ytmusic::sync::read_history(self.db.conn(), limit) {
+                    Ok(items) => ok(json!({"items": items})),
+                    Err(e) => err(e.code(), &e.message(), false),
+                }
+            }
+            "yt.playlists" => {
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::ytmusic::sync::read_playlists(self.db.conn(), limit) {
+                    Ok(items) => ok(json!({"items": items})),
+                    Err(e) => err(e.code(), &e.message(), false),
+                }
+            }
+            "yt.propose" => {
+                let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                let target = params.get("target").cloned().unwrap_or(json!({}));
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("requested via CLI");
+                let target_str =
+                    serde_json::to_string(&target).unwrap_or_else(|_| "{}".to_string());
+                match crate::safety::SafetyGate::create_proposal(
+                    self.db.conn(),
+                    action,
+                    &target_str,
+                    reason,
+                    crate::safety::DEFAULT_PROPOSAL_TTL_SECS,
+                ) {
+                    Ok(p) => {
+                        self.emit(
+                            "proposal_created",
+                            serde_json::to_value(&p).unwrap_or(json!({})),
+                        );
+                        crate::safety::SafetyGate::confirmation_required_error(action, &p.token)
+                    }
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "yt.apply" => {
+                let token = params.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                match crate::safety::SafetyGate::claim_for_apply(self.db.conn(), token) {
+                    Ok(prop) => {
+                        let target: Value =
+                            serde_json::from_str(&prop.target_json).unwrap_or(json!({}));
+                        let res = match prop.action.as_str() {
+                            "yt_like" => {
+                                let vid = target
+                                    .get("video_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                crate::ytmusic::mutate::like(&self.yt, vid, token)
+                            }
+                            "yt_unlike" => {
+                                let vid = target
+                                    .get("video_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                crate::ytmusic::mutate::unlike(&self.yt, vid, token)
+                            }
+                            "yt_playlist_create" => {
+                                let title =
+                                    target.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                let desc = target.get("description").and_then(|v| v.as_str());
+                                crate::ytmusic::mutate::create_playlist(
+                                    &self.yt, title, desc, token,
+                                )
+                            }
+                            "yt_playlist_add" => {
+                                let pid = target
+                                    .get("playlist_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let vid = target
+                                    .get("video_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                crate::ytmusic::mutate::add_to_playlist(&self.yt, pid, vid, token)
+                            }
+                            "yt_playlist_rm" => {
+                                let pid = target
+                                    .get("playlist_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let sid = target
+                                    .get("set_video_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let vid = target.get("video_id").and_then(|v| v.as_str());
+                                crate::ytmusic::mutate::remove_from_playlist(
+                                    &self.yt, pid, sid, vid, token,
+                                )
+                            }
+                            other => {
+                                return (
+                                    err(
+                                        "invalid_argument",
+                                        &format!("unknown proposal action: {other}"),
+                                        false,
+                                    ),
+                                    false,
+                                )
+                            }
+                        };
+                        match res {
+                            Ok(val) => {
+                                let rs = serde_json::to_string(&val)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                let _ = crate::safety::SafetyGate::mark_applied(
+                                    self.db.conn(),
+                                    token,
+                                    &rs,
+                                );
+                                let _ = crate::safety::SafetyGate::record_audit(
+                                    self.db.conn(),
+                                    actor,
+                                    &prop.action,
+                                    &prop.target_json,
+                                    None,
+                                    Some("applied"),
+                                );
+                                self.emit(
+                                    "proposal_applied",
+                                    json!({"token": token, "action": prop.action}),
+                                );
+                                ok(json!({"token": token, "action": prop.action, "applied": true}))
+                            }
+                            Err(e) => {
+                                let _ = crate::safety::SafetyGate::mark_applied(
+                                    self.db.conn(),
+                                    token,
+                                    &e.message(),
+                                );
+                                err(e.code(), &e.message(), e.retryable())
+                            }
+                        }
+                    }
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "yt.reject" => {
+                let token = params.get("token").and_then(|v| v.as_str()).unwrap_or("");
+                match crate::safety::SafetyGate::reject_proposal(self.db.conn(), token) {
+                    Ok(()) => {
+                        self.emit("proposal_rejected", json!({"token": token}));
+                        ok(json!({"token": token, "rejected": true}))
+                    }
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "proposals.ls" => {
+                let status = params.get("status").and_then(|v| v.as_str());
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::safety::SafetyGate::list_proposals(self.db.conn(), status, limit) {
+                    Ok(items) => ok(json!({"items": items})),
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "audit" => {
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                match crate::safety::SafetyGate::list_audit(self.db.conn(), limit) {
+                    Ok(items) => ok(json!({"items": items})),
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
+            "undo" => {
+                let audit_id = params.get("id").and_then(|v| v.as_i64());
+                match crate::safety::SafetyGate::get_undo_target(self.db.conn(), audit_id) {
+                    Ok(Some((id, act))) => {
+                        match &act {
+                            crate::safety::UndoAction::SetVolume { prev } => {
+                                self.app.set_volume(*prev as i64);
+                                self.backend.set_volume(*prev);
+                            }
+                            crate::safety::UndoAction::SetSpeed { prev } => {
+                                self.app.set_speed(*prev);
+                                let _ = self.backend.set_speed(*prev);
+                            }
+                            crate::safety::UndoAction::SetEq { prev } => {
+                                if let Some(p) = EqPreset::parse(prev) {
+                                    self.app.eq = p;
+                                    let _ = self.backend.set_eq(p);
+                                }
+                            }
+                            crate::safety::UndoAction::SetNormalize { prev } => {
+                                self.app.normalize = *prev;
+                                let _ = self.backend.set_normalize(*prev);
+                            }
+                            crate::safety::UndoAction::SetCrossfade { prev } => {
+                                self.app.set_crossfade(*prev);
+                                self.backend.set_crossfade(*prev);
+                            }
+                            crate::safety::UndoAction::RemoveQueueItem { item_id } => {
+                                self.app.remove_by_item_id(*item_id);
+                            }
+                            crate::safety::UndoAction::DeletePlaylist { playlist_id } => {
+                                let _ = self.db.playlist_delete(*playlist_id);
+                            }
+                            _ => {}
+                        }
+                        let _ = crate::safety::SafetyGate::mark_undone(self.db.conn(), id);
+                        self.persist();
+                        self.emit_state();
+                        ok(json!({"undone_audit_id": id, "action": act}))
+                    }
+                    Ok(None) => err("not_found", "no undoable action found", false),
+                    Err(e) => err(e.code(), &e.to_string(), false),
+                }
+            }
             _ => err(
                 "unknown_method",
                 &format!("unknown method: {method}"),
@@ -1230,6 +1788,11 @@ fn handle_conn(
     shutdown: Arc<AtomicBool>,
     activity: Arc<AtomicU64>,
 ) {
+    // macOS accepted sockets inherit listener's O_NONBLOCK; clear it so
+    // replies >16 KB (e.g., 100-track playlists) never truncate on EAGAIN.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let read_half = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -1378,6 +1941,56 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     let reducer_shutdown = shutdown.clone();
     let reducer_activity = activity.clone();
     let idle_secs = cfg.idle_timeout_secs;
+    let cookie_auth = std::env::var("DECK_YT_COOKIES")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let p = paths.config_dir.join("cookies.txt");
+            if p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        })
+        .and_then(|p| crate::ytmusic::auth::CookieAuth::from_file(&p));
+    let yt = crate::ytmusic::InnerTubeClient::new(cookie_auth);
+    let now_playing = crate::media::NowPlayingBridge::new();
+
+    // Opt-in localhost-only HTTP/1.1 API (off by default unless DECK_HTTP_PORT is set).
+    let http_srv = std::env::var("DECK_HTTP_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .and_then(|port| {
+            let tok =
+                crate::daemon::http::load_or_create_token(&paths.config_dir.join("api.token"))
+                    .ok()?;
+            let rpc_tx = req_tx.clone();
+            let rpc_fn: crate::daemon::http::RpcHandler = Arc::new(move |method, params| {
+                let (reply_tx, reply_rx) = channel();
+                if rpc_tx
+                    .send(Msg::Request {
+                        method: method.to_string(),
+                        params,
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    return err("runtime_error", "daemon shutting down", true);
+                }
+                reply_rx
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| err("runtime_error", "timeout", true))
+            });
+            let ev_hub = hub.clone();
+            let ev_fn: crate::daemon::http::EventSubFn = Arc::new(move || {
+                let id = ev_hub.next_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = channel();
+                ev_hub.subs.lock().unwrap().insert(id, tx);
+                rx
+            });
+            crate::daemon::http::start_http_server(port, tok, rpc_fn, ev_fn).ok()
+        });
+
     let reducer_handle = std::thread::spawn(move || {
         let mut reducer = Reducer {
             db,
@@ -1391,6 +2004,10 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             prefetched_for: None,
             last_progress: Instant::now(),
             proposal_counter: 0,
+            yt,
+            active_radio_seed: None,
+            active_mood: None,
+            now_playing,
         };
         loop {
             match req_rx.recv_timeout(Duration::from_millis(200)) {
@@ -1450,6 +2067,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     }
 
     hub.closed.store(true, Ordering::Relaxed);
+    drop(http_srv);
     drop(req_tx);
     let _ = reducer_handle.join();
     let _ = std::fs::remove_file(paths.socket_path());

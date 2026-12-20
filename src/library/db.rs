@@ -162,6 +162,10 @@ impl Db {
         Ok(Db { conn })
     }
 
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn upsert_track(&self, t: &Track) -> Result<()> {
         self.conn.execute(
             "INSERT INTO tracks (id, source, source_id, source_url, title, artist, album, duration_secs, artwork_url, music_video_type, updated_at)

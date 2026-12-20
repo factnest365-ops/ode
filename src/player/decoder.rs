@@ -45,7 +45,9 @@ pub fn build_ffmpeg_args(
 
     let mut filters: Vec<String> = Vec::new();
     if settings.normalize {
-        filters.push("loudnorm=I=-16:TP=-1.5:LRA=11".to_string());
+        // Phase 6 RSS fix: loudnorm allocated ~52 MB ring buffer (71 MB ffmpeg RSS);
+        // dynaudnorm stays flat at ~17.6 MB RSS / 6.6 MB dirty.
+        filters.push("dynaudnorm=f=250:g=31:p=0.95".to_string());
     }
     if let Some(eq) = settings.eq.ffmpeg_filter() {
         filters.push(eq);
@@ -409,7 +411,7 @@ mod tests {
         assert!(joined.contains("-reconnect 1"), "{joined}");
         assert!(joined.contains("-reconnect_streamed 1"), "{joined}");
         assert!(joined.contains("-reconnect_delay_max 5"), "{joined}");
-        assert!(joined.contains("loudnorm=I=-16:TP=-1.5:LRA=11"), "{joined}");
+        assert!(joined.contains("dynaudnorm=f=250:g=31:p=0.95"), "{joined}");
         assert!(joined.contains("equalizer=f=60"), "{joined}");
         assert!(joined.contains("-f f32le"), "{joined}");
         assert!(joined.contains("-ar 48000"), "{joined}");
