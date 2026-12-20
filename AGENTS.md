@@ -9,7 +9,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
    - `deck <cmd> --json` CLI + Unix socket (`0600`) + NDJSON events (`deck events --json`) + opt-in localhost HTTP/1.1 API.
    - `deck` / `deck ui` attachable `ratatui` TUI (socket-only client; zero direct DB/mpv ownership).
 2. **NO MCP.** Do not add `deck mcp` or any MCP server.
-3. **NO `tokio`, NO Electron/WebView/Node/Python, NO `ffmpeg` sidecar, NO external plugin host.** Use `std::thread` + `std::sync::mpsc` + one single-threaded reducer loop (`app.rs`).
+3. **NO `tokio`, NO Electron/WebView/Node/Python, NO FFT/DSP visualizer sidecar, NO external plugin host.** Use `std::thread` + `std::sync::mpsc` + one single-threaded reducer loop (`app.rs`).
 4. **NO taste subsystem in v1** (deferred to v2): no taste-learning engine, no taste profiles, no behavioral scoring/re-ranking, no rule DSL, no taste interviews, no `taste_*` tables.
 5. **YouTube Music is primary** (direct InnerTube HTTP via `ureq` + `rustls`, `yt-dlp -f bestaudio -g --no-playlist` strictly on-demand and reaped immediately).
 6. **Spotify is public playlist import ONLY** (no login, no Premium, no Spotify playback, no Spotify recommendations). Match onto YT Music official audio (`MUSIC_VIDEO_TYPE_ATV`).
@@ -20,7 +20,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
    - `yt-dlp` idle = **0 MB** (reaped immediately)
    - `deck ui` open = +3-6 MB (0 MB detached)
    - Combined playing headless <= **60 MB**; UI open <= **68 MB**
-9. **Required `mpv` flags:** `--no-video --no-audio-display --demuxer-max-bytes=4MiB --demuxer-max-back-bytes=2MiB --cache-secs=20 --idle=yes`
+9. **Audio engine (Phase 0 amendment, see `docs/phase0/summary.md`):** On macOS 27.2.1, Homebrew `mpv 0.41.0_9` and `0.42.0_1` both fail the RSS gate (113 MB idle, +15 MB/s unbounded `Malloc Large`). v1 uses `ffmpeg` on-demand decode (48 kHz stereo PCM stdout pipe, **20.1 MB RSS / 5.5 MB dirty flat**, **0 MB idle**) into native Rust `cpal` CoreAudio behind an `AudioBackend` trait (with `--ao=null`/silent test sink support). Keep `mpv` out until upstream fixes the leak; never add an FFT/visualizer sidecar.
 10. **Never persist expiring stream URLs.** Store canonical `source_url` / `video_id`; resolve at play time + prefetch at most 1 track ahead; retry once on 403/playback error.
 11. **Release profile:** `opt-level = "s"`, `lto = true`, `strip = true` (single binary).
 
