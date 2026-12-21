@@ -438,6 +438,13 @@ impl Reducer {
             pos_secs: Some(pos),
         });
         self.start_history();
+        crate::config::append_log(
+            &self.paths,
+            &format!(
+                "track_started item={} track={} title={} pos={:.1}",
+                item.item_id, item.track.source_id, item.track.title, pos
+            ),
+        );
         self.persist();
         self.emit(
             "track_changed",
@@ -537,6 +544,18 @@ impl Reducer {
         reply: Option<Sender<Value>>,
         chain_skip: bool,
     ) {
+        crate::config::append_log(
+            &self.paths,
+            &format!(
+                "load_failed item={} track={} code={} attempt={}/{} msg={}",
+                item.item_id,
+                item.track.source_id,
+                f.code,
+                attempts + 1,
+                max_attempts.min(3),
+                crate::redact::redact(&f.message)
+            ),
+        );
         self.app.set_current(Some(item.item_id), 0.0);
         self.emit(
             "error",
@@ -547,7 +566,9 @@ impl Reducer {
                 "item_id": item.item_id,
             }),
         );
-        if !chain_skip || f.code == "missing_binary" || attempts >= max_attempts {
+        // Stop after 3 consecutive failures so a blocked network never burns through the whole queue.
+        let cap = max_attempts.min(3);
+        if !chain_skip || f.code == "missing_binary" || attempts + 1 >= cap {
             self.app.state = PlayState::Paused;
             self.persist();
             self.emit_state();
@@ -678,6 +699,18 @@ impl Reducer {
     }
 
     fn handle_eof(&mut self) {
+        if let Some(cur) = self.app.current_item() {
+            crate::config::append_log(
+                &self.paths,
+                &format!(
+                    "eof item={} track={} pos={:.1} dur={:?}",
+                    cur.item_id,
+                    cur.track.source_id,
+                    self.app.position_secs,
+                    cur.track.duration_secs
+                ),
+            );
+        }
         self.finish_history(1.0, false);
         match self.app.advance_after_eof() {
             Some(idx) => {
@@ -699,6 +732,15 @@ impl Reducer {
     }
 
     fn handle_playback_error(&mut self, message: String) {
+        crate::config::append_log(
+            &self.paths,
+            &format!(
+                "playback_error item={:?} pos={:.1} msg={}",
+                self.app.current_item_id,
+                self.app.position_secs,
+                crate::redact::redact(&message)
+            ),
+        );
         self.emit("error", json!({
             "code": "playback_error", "message": crate::redact::redact(&message), "retryable": false,
             "item_id": self.app.current_item_id,
@@ -913,10 +955,10 @@ impl Reducer {
                     );
                 }
                 self.emit_state();
-            } else if self.backend.is_ended() {
-                self.handle_eof();
             } else if let Some(msg) = self.backend.take_error() {
                 self.handle_playback_error(msg);
+            } else if self.backend.is_ended() {
+                self.handle_eof();
             } else {
                 self.maybe_prefetch();
             }

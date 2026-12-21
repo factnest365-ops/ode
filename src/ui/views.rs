@@ -309,7 +309,19 @@ fn render_queue(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
             ListItem::new(line).style(style)
         })
         .collect();
-    frame.render_widget(List::new(items).block(block), area);
+    let mut list_state = ratatui::widgets::ListState::default();
+    let sel = state
+        .current
+        .as_ref()
+        .and_then(|c| state.queue.iter().position(|q| q.item_id == c.item_id))
+        .unwrap_or(state.queue_cursor);
+    let target = if state.queue_cursor > 0 {
+        state.queue_cursor
+    } else {
+        sel
+    };
+    list_state.select(Some(target.min(state.queue.len().saturating_sub(1))));
+    frame.render_stateful_widget(List::new(items).block(block), area, &mut list_state);
 }
 
 fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
@@ -436,7 +448,13 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
             ListItem::new(format!("[{}] {} — {}", e.section, e.title, e.subtitle)).style(s)
         })
         .collect();
-    frame.render_widget(List::new(items).block(block), area);
+    let mut list_state = ratatui::widgets::ListState::default();
+    list_state.select(Some(
+        state
+            .library_cursor
+            .min(state.library_items.len().saturating_sub(1)),
+    ));
+    frame.render_stateful_widget(List::new(items).block(block), area, &mut list_state);
 }
 
 fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {

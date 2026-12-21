@@ -16,8 +16,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const RANGE_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB single reusable HTTP window (~16 s of Opus)
+const RANGE_CHUNK_BYTES: usize = 512 * 1024; // 512 KiB single reusable HTTP window (~32 s of Opus)
 const MAX_OPUS_FRAME_SAMPLES: usize = 5760; // 120 ms @ 48 kHz
+const MAX_RANGE_RETRIES: usize = 3;
 
 /// True when this source + settings can run on the zero-subprocess Rust Opus path.
 pub fn is_native_opus_candidate(source: &str, settings: &AudioSettings) -> bool {
@@ -105,41 +106,67 @@ impl HttpRangeReader {
             None => start + RANGE_CHUNK_BYTES as u64 - 1,
         };
         let range_hdr = format!("bytes={start}-{end}");
-        let resp = self
-            .agent
-            .get(&self.url)
-            .set("Range", &range_hdr)
-            .call()
-            .map_err(|e| io::Error::other(format!("http range failed: {e}")))?;
-        if self.total_len.is_none() {
-            if let Some(cr) = resp.header("Content-Range") {
-                if let Some(total_s) = cr.rsplit('/').next() {
-                    if let Ok(n) = total_s.trim().parse::<u64>() {
-                        if n > 0 {
-                            self.total_len = Some(n);
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..MAX_RANGE_RETRIES {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250 * attempt as u64));
+                // Fresh agent on retry in case a keep-alive TLS socket died mid-stream.
+                self.agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(12))
+                    .build();
+            }
+            let resp = match self
+                .agent
+                .get(&self.url)
+                .set("User-Agent", "Mozilla/5.0")
+                .set("Range", &range_hdr)
+                .call()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(io::Error::other(format!(
+                        "http range {range_hdr} attempt {}/{} failed: {e}",
+                        attempt + 1,
+                        MAX_RANGE_RETRIES
+                    )));
+                    continue;
+                }
+            };
+            if self.total_len.is_none() {
+                if let Some(cr) = resp.header("Content-Range") {
+                    if let Some(total_s) = cr.rsplit('/').next() {
+                        if let Ok(n) = total_s.trim().parse::<u64>() {
+                            if n > 0 {
+                                self.total_len = Some(n);
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut reader = resp.into_reader();
-        let mut filled = 0usize;
-        while filled < self.buf.len() {
-            match reader.read(&mut self.buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    if filled > 0 {
+            let mut reader = resp.into_reader();
+            let mut filled = 0usize;
+            let mut read_err = None;
+            while filled < self.buf.len() {
+                match reader.read(&mut self.buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_err = Some(e);
                         break;
                     }
-                    return Err(e);
                 }
             }
+            if filled > 0 {
+                self.buf_start = start;
+                self.buf_len = filled;
+                return Ok(());
+            }
+            last_err =
+                read_err.or_else(|| Some(io::Error::other(format!("empty body for {range_hdr}"))));
         }
-        self.buf_start = start;
-        self.buf_len = filled;
-        Ok(())
+        Err(last_err.unwrap_or_else(|| io::Error::other(format!("http range failed: {range_hdr}"))))
     }
 }
 
@@ -310,10 +337,12 @@ pub fn spawn_native_opus(
     let consumed_out = Arc::new(AtomicU64::new(0));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let read_failed = Arc::new(AtomicBool::new(false));
     let (tx, rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = sync_channel(CHANNEL_BOUND);
 
     let frames_writer = frames_read.clone();
     let stop_worker = stop_flag.clone();
+    let failed_worker = read_failed.clone();
     let tail_worker = stderr_tail.clone();
     let normalize = settings.normalize;
     let skip_initial = if start_pos_secs <= 0.05 { pre_skip } else { 0 };
@@ -389,6 +418,7 @@ pub fn spawn_native_opus(
                     }
                     Ok(false) => break,
                     Err(e) => {
+                        failed_worker.store(true, Ordering::Relaxed);
                         if let Ok(mut t) = tail_worker.lock() {
                             *t = format!("native opus read error: {e:?}");
                         }
@@ -396,7 +426,10 @@ pub fn spawn_native_opus(
                     }
                 }
             }
-            if !out_chunk.is_empty() && !stop_worker.load(Ordering::Relaxed) {
+            if !out_chunk.is_empty()
+                && !stop_worker.load(Ordering::Relaxed)
+                && !failed_worker.load(Ordering::Relaxed)
+            {
                 if normalize {
                     leveler.process(&mut out_chunk);
                 }
@@ -413,6 +446,7 @@ pub fn spawn_native_opus(
         frames_read,
         consumed_out,
         stop_flag,
+        read_failed,
         start_pos_secs,
         settings.speed,
         duration_src_secs,

@@ -70,6 +70,7 @@ pub struct Decoder {
     cur: Vec<f32>,
     cur_off: usize,
     disconnected: AtomicBool,
+    pub read_failed: Arc<AtomicBool>,
     frames_read: Arc<AtomicU64>,
     consumed_out: Arc<AtomicU64>,
     child: Option<Arc<Mutex<Child>>>,
@@ -87,6 +88,7 @@ impl Decoder {
         frames_read: Arc<AtomicU64>,
         consumed_out: Arc<AtomicU64>,
         stop_flag: Arc<AtomicBool>,
+        read_failed: Arc<AtomicBool>,
         start_pos_secs: f64,
         speed: f32,
         duration_src_secs: Option<f64>,
@@ -97,6 +99,7 @@ impl Decoder {
             cur: Vec::new(),
             cur_off: 0,
             disconnected: AtomicBool::new(false),
+            read_failed,
             frames_read,
             consumed_out,
             child: None,
@@ -272,6 +275,7 @@ pub fn spawn_decoder(
         cur: Vec::new(),
         cur_off: 0,
         disconnected: AtomicBool::new(false),
+        read_failed: Arc::new(AtomicBool::new(false)),
         frames_read,
         consumed_out,
         child: Some(Arc::new(Mutex::new(child))),
@@ -394,18 +398,20 @@ impl Shared {
         }
         let n = self.primary.as_mut().unwrap().pull_into(out);
         if n < requested {
-            let drained = self
+            let (drained, failed) = self
                 .primary
                 .as_ref()
-                .map(|p| p.is_drained())
-                .unwrap_or(false);
+                .map(|p| (p.is_drained(), p.read_failed.load(Ordering::Relaxed)))
+                .unwrap_or((false, false));
             if drained {
-                if self.next.is_some() {
+                if !failed && self.next.is_some() {
                     self.promote();
                     let rest = self.pull(&mut out[n * CHANNELS..]);
                     return n + rest;
                 }
-                self.ended.store(true, Ordering::Relaxed);
+                if !failed {
+                    self.ended.store(true, Ordering::Relaxed);
+                }
             }
         }
         n
@@ -415,10 +421,11 @@ impl Shared {
             return None;
         }
         let p = self.primary.as_ref()?;
-        if p.disconnected.load(Ordering::Relaxed)
+        let zero_audio_exit = p.disconnected.load(Ordering::Relaxed)
             && p.frames_read.load(Ordering::Relaxed) == 0
-            && p.consumed_out.load(Ordering::Relaxed) == 0
-        {
+            && p.consumed_out.load(Ordering::Relaxed) == 0;
+        let mid_track_fail = p.is_drained() && p.read_failed.load(Ordering::Relaxed);
+        if zero_audio_exit || mid_track_fail {
             self.error_taken = true;
             let tail = p
                 .stderr_tail
@@ -484,5 +491,36 @@ mod tests {
         s.normalize = false;
         let args = build_ffmpeg_args("/music/song.flac", 0.0, &s);
         assert!(!args.iter().any(|a| a == "-af"), "{args:?}");
+    }
+
+    #[test]
+    fn mid_track_read_failure_triggers_error_not_eof() {
+        let (tx, rx) = sync_channel(2);
+        let frames_read = Arc::new(AtomicU64::new(48_000));
+        let consumed_out = Arc::new(AtomicU64::new(48_000));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let read_failed = Arc::new(AtomicBool::new(true));
+        let tail = Arc::new(Mutex::new("http range 500".to_string()));
+        drop(tx); // simulate closed stream after error
+        let dec = Decoder::from_native_channel(
+            rx,
+            frames_read,
+            consumed_out,
+            stop_flag,
+            read_failed,
+            0.0,
+            1.0,
+            Some(214.0),
+            tail,
+        );
+        let mut shared = Shared {
+            primary: Some(dec),
+            ..Shared::default()
+        };
+        let mut out = vec![0.0f32; 512];
+        assert_eq!(shared.pull(&mut out), 0);
+        assert!(!shared.ended.load(Ordering::Relaxed));
+        let err = shared.take_error().expect("expected mid-track error");
+        assert!(err.contains("http range 500"), "{err}");
     }
 }
