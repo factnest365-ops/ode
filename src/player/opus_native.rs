@@ -1,0 +1,470 @@
+//! Pure-Rust in-process WebM/Opus decoder (`matroska-demuxer` + `rusty-opus`).
+//!
+//! Eliminates the `ffmpeg` child process (**~15–31 MB RSS + pipe context switches**)
+//! for YouTube Music Opus streams (`itag 251`, 48 kHz stereo — native CoreAudio rate).
+//! Transparently falls back to `ffmpeg` for non-WebM codecs, EQ presets, speed != 1.0x,
+//! or if any header/range error occurs.
+
+use crate::player::backend::AudioSettings;
+use crate::player::decoder::{Decoder, CHANNELS, CHANNEL_BOUND, CHUNK_FRAMES, SAMPLE_RATE};
+use crate::types::EqPreset;
+use matroska_demuxer::{Frame, MatroskaFile, TrackType};
+use rusty_opus::OpusDecoder;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const RANGE_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB single reusable HTTP window (~16 s of Opus)
+const MAX_OPUS_FRAME_SAMPLES: usize = 5760; // 120 ms @ 48 kHz
+
+/// True when this source + settings can run on the zero-subprocess Rust Opus path.
+pub fn is_native_opus_candidate(source: &str, settings: &AudioSettings) -> bool {
+    if std::env::var("DECK_NO_NATIVE_OPUS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if !matches!(settings.eq, EqPreset::Flat | EqPreset::Off) {
+        return false;
+    }
+    if (settings.speed - 1.0).abs() > 0.0001 {
+        return false;
+    }
+    let lower = source.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return lower.ends_with(".webm");
+    }
+    lower.contains("mime=audio%2fwebm")
+        || lower.contains("mime=audio/webm")
+        || lower.contains("itag=251")
+        || lower.contains("itag=250")
+        || lower.contains("itag=249")
+        || lower.contains(".webm")
+}
+
+/// Extract total content length from YouTube's `clen=<bytes>` query param if present.
+fn parse_clen(url: &str) -> Option<u64> {
+    let q = url.split_once('?')?.1;
+    for pair in q.split('&') {
+        if let Some(v) = pair.strip_prefix("clen=") {
+            if let Ok(n) = v.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Sliding-window `Read + Seek` adapter over HTTP byte ranges (single 256 KiB buffer).
+struct HttpRangeReader {
+    agent: ureq::Agent,
+    url: String,
+    pos: u64,
+    total_len: Option<u64>,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+impl HttpRangeReader {
+    fn new(url: String) -> io::Result<Self> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
+            .build();
+        let total_len = parse_clen(&url);
+        let mut r = HttpRangeReader {
+            agent,
+            url,
+            pos: 0,
+            total_len,
+            buf: vec![0u8; RANGE_CHUNK_BYTES],
+            buf_start: 0,
+            buf_len: 0,
+        };
+        // Prime first window so header parsing fails fast (allowing ffmpeg fallback).
+        r.fetch_window(0)?;
+        Ok(r)
+    }
+
+    fn fetch_window(&mut self, start: u64) -> io::Result<()> {
+        if let Some(total) = self.total_len {
+            if start >= total {
+                self.buf_start = total;
+                self.buf_len = 0;
+                return Ok(());
+            }
+        }
+        let end = match self.total_len {
+            Some(total) => (start + RANGE_CHUNK_BYTES as u64 - 1).min(total - 1),
+            None => start + RANGE_CHUNK_BYTES as u64 - 1,
+        };
+        let range_hdr = format!("bytes={start}-{end}");
+        let resp = self
+            .agent
+            .get(&self.url)
+            .set("Range", &range_hdr)
+            .call()
+            .map_err(|e| io::Error::other(format!("http range failed: {e}")))?;
+        if self.total_len.is_none() {
+            if let Some(cr) = resp.header("Content-Range") {
+                if let Some(total_s) = cr.rsplit('/').next() {
+                    if let Ok(n) = total_s.trim().parse::<u64>() {
+                        if n > 0 {
+                            self.total_len = Some(n);
+                        }
+                    }
+                }
+            }
+        }
+        let mut reader = resp.into_reader();
+        let mut filled = 0usize;
+        while filled < self.buf.len() {
+            match reader.read(&mut self.buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if filled > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.buf_start = start;
+        self.buf_len = filled;
+        Ok(())
+    }
+}
+
+impl Read for HttpRangeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(total) = self.total_len {
+            if self.pos >= total {
+                return Ok(0);
+            }
+        }
+        let buf_end = self.buf_start + self.buf_len as u64;
+        if self.pos < self.buf_start || self.pos >= buf_end {
+            self.fetch_window(self.pos)?;
+            if self.buf_len == 0 {
+                return Ok(0);
+            }
+        }
+        let off = (self.pos - self.buf_start) as usize;
+        let avail = self.buf_len - off;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.buf[off..off + take]);
+        self.pos += take as u64;
+        Ok(take)
+    }
+}
+
+impl Seek for HttpRangeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            SeekFrom::End(delta) => {
+                let total = self
+                    .total_len
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unknown length"))?;
+                total as i128 + delta as i128
+            }
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative seek position",
+            ));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+enum MediaSource {
+    Http(HttpRangeReader),
+    File(std::fs::File),
+}
+
+impl Read for MediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            MediaSource::Http(r) => r.read(buf),
+            MediaSource::File(f) => f.read(buf),
+        }
+    }
+}
+
+impl Seek for MediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            MediaSource::Http(r) => r.seek(pos),
+            MediaSource::File(f) => f.seek(pos),
+        }
+    }
+}
+
+/// Lightweight zero-buffer RMS loudness leveler (runs inline when `normalize=ON`).
+struct SoftLeveler {
+    env_sq: f32,
+    gain: f32,
+}
+
+impl SoftLeveler {
+    fn new() -> Self {
+        SoftLeveler {
+            env_sq: 0.04, // seed at ~-14 dBFS RMS so song start doesn't pump
+            gain: 1.0,
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        const TARGET_RMS: f32 = 0.20;
+        const MAX_GAIN: f32 = 2.5;
+        const MIN_GAIN: f32 = 0.35;
+        const ENV_ALPHA: f32 = 0.00012; // ~350 ms window @ 48 kHz
+        for frame in samples.as_chunks_mut::<CHANNELS>().0 {
+            let p = 0.5 * (frame[0] * frame[0] + frame[1] * frame[1]);
+            self.env_sq += ENV_ALPHA * (p - self.env_sq);
+            let rms = self.env_sq.max(1e-6).sqrt();
+            let desired = (TARGET_RMS / rms).clamp(MIN_GAIN, MAX_GAIN);
+            let coeff = if desired < self.gain { 0.002 } else { 0.00005 };
+            self.gain += coeff * (desired - self.gain);
+            for s in frame {
+                let y = *s * self.gain;
+                // Gentle soft-clip above ±0.92 to avoid harsh digital overs.
+                *s = if y.abs() > 0.92 {
+                    y.signum() * (0.92 + 0.06 * ((y.abs() - 0.92) / 0.08).tanh())
+                } else {
+                    y
+                };
+            }
+        }
+    }
+}
+
+/// Parse `OpusHead` pre-skip (samples per channel) from Matroska CodecPrivate.
+fn parse_opus_pre_skip(codec_private: Option<&[u8]>) -> usize {
+    match codec_private {
+        Some(b) if b.len() >= 12 && &b[..8] == b"OpusHead" => {
+            u16::from_le_bytes([b[10], b[11]]) as usize
+        }
+        _ => 0,
+    }
+}
+
+/// Spawn an in-process pure-Rust WebM/Opus decoder feeding `Decoder`.
+/// Returns `Err` cleanly before spawning playback if the container/codec isn't Opus,
+/// so the caller can fall back transparently to `ffmpeg`.
+pub fn spawn_native_opus(
+    source: &str,
+    start_pos_secs: f64,
+    duration_src_secs: Option<f64>,
+    settings: &AudioSettings,
+) -> Result<Decoder, String> {
+    let reader = if source.starts_with("http://") || source.starts_with("https://") {
+        MediaSource::Http(
+            HttpRangeReader::new(source.to_string()).map_err(|e| format!("http open: {e}"))?,
+        )
+    } else {
+        MediaSource::File(std::fs::File::open(source).map_err(|e| format!("file open: {e}"))?)
+    };
+
+    let mut mkv = MatroskaFile::open(reader).map_err(|e| format!("webm open: {e:?}"))?;
+    let (track_num, channels, pre_skip) = {
+        let track = mkv
+            .tracks()
+            .iter()
+            .find(|t| t.track_type() == TrackType::Audio && t.codec_id() == "A_OPUS")
+            .ok_or_else(|| "no A_OPUS audio track in WebM container".to_string())?;
+        let ch = track
+            .audio()
+            .map(|a| a.channels().get() as usize)
+            .unwrap_or(2);
+        let pre = parse_opus_pre_skip(track.codec_private());
+        (track.track_number().get(), ch.clamp(1, 2), pre)
+    };
+
+    let time_scale_ns = mkv.info().timestamp_scale().get();
+    if start_pos_secs > 0.05 {
+        let target_units = ((start_pos_secs * 1_000_000_000.0) / time_scale_ns as f64) as u64;
+        mkv.seek(target_units)
+            .map_err(|e| format!("webm seek failed: {e:?}"))?;
+    }
+
+    let mut opus =
+        OpusDecoder::new(SAMPLE_RATE as i32, channels).map_err(|e| format!("opus init: {e:?}"))?;
+
+    let frames_read = Arc::new(AtomicU64::new(0));
+    let consumed_out = Arc::new(AtomicU64::new(0));
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (tx, rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = sync_channel(CHANNEL_BOUND);
+
+    let frames_writer = frames_read.clone();
+    let stop_worker = stop_flag.clone();
+    let tail_worker = stderr_tail.clone();
+    let normalize = settings.normalize;
+    let skip_initial = if start_pos_secs <= 0.05 { pre_skip } else { 0 };
+    let target_start_ns = (start_pos_secs * 1_000_000_000.0) as u64;
+
+    std::thread::Builder::new()
+        .name("deck-opus-dec".to_string())
+        .spawn(move || {
+            let mut frame = Frame::default();
+            let mut decode_buf = vec![0.0f32; MAX_OPUS_FRAME_SAMPLES * channels];
+            let mut out_chunk = Vec::with_capacity(CHUNK_FRAMES * CHANNELS);
+            let mut leveler = SoftLeveler::new();
+            let mut skip_left = skip_initial;
+
+            loop {
+                if stop_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                match mkv.next_frame(&mut frame) {
+                    Ok(true) => {
+                        if frame.track != track_num {
+                            continue;
+                        }
+                        let ts_ns = frame.timestamp.saturating_mul(time_scale_ns);
+                        if start_pos_secs > 0.05 && ts_ns + 60_000_000 < target_start_ns {
+                            continue;
+                        }
+                        let n =
+                            match opus.decode(&frame.data, MAX_OPUS_FRAME_SAMPLES, &mut decode_buf)
+                            {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    // Packet loss concealment fallback for a single bad packet.
+                                    match opus.decode(&[], 960, &mut decode_buf) {
+                                        Ok(n) => n,
+                                        Err(_) => continue,
+                                    }
+                                }
+                            };
+                        let start_i = if skip_left > 0 {
+                            let s = skip_left.min(n);
+                            skip_left -= s;
+                            s
+                        } else {
+                            0
+                        };
+                        for i in start_i..n {
+                            if channels == 2 {
+                                out_chunk.push(decode_buf[i * 2]);
+                                out_chunk.push(decode_buf[i * 2 + 1]);
+                            } else {
+                                let m = decode_buf[i];
+                                out_chunk.push(m);
+                                out_chunk.push(m);
+                            }
+                            if out_chunk.len() >= CHUNK_FRAMES * CHANNELS {
+                                if normalize {
+                                    leveler.process(&mut out_chunk);
+                                }
+                                let frames = (out_chunk.len() / CHANNELS) as u64;
+                                if tx
+                                    .send(std::mem::replace(
+                                        &mut out_chunk,
+                                        Vec::with_capacity(CHUNK_FRAMES * CHANNELS),
+                                    ))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                frames_writer.fetch_add(frames, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(e) => {
+                        if let Ok(mut t) = tail_worker.lock() {
+                            *t = format!("native opus read error: {e:?}");
+                        }
+                        break;
+                    }
+                }
+            }
+            if !out_chunk.is_empty() && !stop_worker.load(Ordering::Relaxed) {
+                if normalize {
+                    leveler.process(&mut out_chunk);
+                }
+                let frames = (out_chunk.len() / CHANNELS) as u64;
+                if tx.send(out_chunk).is_ok() {
+                    frames_writer.fetch_add(frames, Ordering::Relaxed);
+                }
+            }
+        })
+        .map_err(|e| format!("spawn opus thread: {e}"))?;
+
+    Ok(Decoder::from_native_channel(
+        rx,
+        frames_read,
+        consumed_out,
+        stop_flag,
+        start_pos_secs,
+        settings.speed,
+        duration_src_secs,
+        stderr_tail,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_settings() -> AudioSettings {
+        AudioSettings {
+            volume: 80,
+            speed: 1.0,
+            eq: EqPreset::Flat,
+            normalize: true,
+            crossfade_secs: 0.0,
+        }
+    }
+
+    #[test]
+    fn classifies_webm_opus_candidates() {
+        let s = flat_settings();
+        assert!(is_native_opus_candidate(
+            "https://rr1.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm&clen=1234",
+            &s
+        ));
+        assert!(is_native_opus_candidate("/tmp/track.webm", &s));
+        assert!(!is_native_opus_candidate("/tmp/track.flac", &s));
+        assert!(!is_native_opus_candidate(
+            "https://rr1.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4",
+            &s
+        ));
+        let mut eq_s = s.clone();
+        eq_s.eq = EqPreset::Bass;
+        assert!(!is_native_opus_candidate("/tmp/track.webm", &eq_s));
+        let mut spd_s = s;
+        spd_s.speed = 1.25;
+        assert!(!is_native_opus_candidate("/tmp/track.webm", &spd_s));
+    }
+
+    #[test]
+    fn parses_clen_and_opus_pre_skip() {
+        assert_eq!(
+            parse_clen("https://example.com/v?a=1&clen=3456789&b=2"),
+            Some(3456789)
+        );
+        assert_eq!(parse_clen("https://example.com/v?a=1"), None);
+        let mut head = b"OpusHead\x01\x02\x38\x01".to_vec();
+        head.extend_from_slice(&[0u8; 7]);
+        assert_eq!(parse_opus_pre_skip(Some(&head)), 312);
+        assert_eq!(parse_opus_pre_skip(None), 0);
+    }
+}

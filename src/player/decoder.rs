@@ -72,7 +72,8 @@ pub struct Decoder {
     disconnected: AtomicBool,
     frames_read: Arc<AtomicU64>,
     consumed_out: Arc<AtomicU64>,
-    child: Arc<Mutex<Child>>,
+    child: Option<Arc<Mutex<Child>>>,
+    stop_flag: Option<Arc<AtomicBool>>,
     start_pos_secs: f64,
     speed: f32,
     duration_src_secs: Option<f64>,
@@ -80,13 +81,47 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_native_channel(
+        rx: Receiver<Vec<f32>>,
+        frames_read: Arc<AtomicU64>,
+        consumed_out: Arc<AtomicU64>,
+        stop_flag: Arc<AtomicBool>,
+        start_pos_secs: f64,
+        speed: f32,
+        duration_src_secs: Option<f64>,
+        stderr_tail: Arc<Mutex<String>>,
+    ) -> Self {
+        Decoder {
+            rx,
+            cur: Vec::new(),
+            cur_off: 0,
+            disconnected: AtomicBool::new(false),
+            frames_read,
+            consumed_out,
+            child: None,
+            stop_flag: Some(stop_flag),
+            start_pos_secs,
+            speed,
+            duration_src_secs,
+            stderr_tail,
+        }
+    }
     pub fn pid(&self) -> i32 {
-        self.child.lock().map(|c| c.id() as i32).unwrap_or(-1)
+        self.child
+            .as_ref()
+            .and_then(|ch| ch.lock().ok().map(|c| c.id() as i32))
+            .unwrap_or(0)
     }
     fn kill(&self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(flag) = &self.stop_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(ch) = &self.child {
+            if let Ok(mut c) = ch.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
     }
     pub fn source_position(&self) -> f64 {
@@ -159,6 +194,18 @@ pub fn spawn_decoder(
     duration_src_secs: Option<f64>,
     settings: &AudioSettings,
 ) -> Result<Decoder, String> {
+    // Prefer zero-subprocess pure-Rust WebM/Opus decoder when eligible.
+    // Falls back transparently to ffmpeg on any non-Opus/EQ/speed/header case.
+    if crate::player::opus_native::is_native_opus_candidate(source, settings) {
+        if let Ok(dec) = crate::player::opus_native::spawn_native_opus(
+            source,
+            start_pos_secs,
+            duration_src_secs,
+            settings,
+        ) {
+            return Ok(dec);
+        }
+    }
     let ffmpeg = crate::resolve::ytdlp::binary_in_path("ffmpeg")
         .ok_or_else(|| "missing_binary: ffmpeg not found on PATH".to_string())?;
     let args = build_ffmpeg_args(source, start_pos_secs, settings);
@@ -227,7 +274,8 @@ pub fn spawn_decoder(
         disconnected: AtomicBool::new(false),
         frames_read,
         consumed_out,
-        child: Arc::new(Mutex::new(child)),
+        child: Some(Arc::new(Mutex::new(child))),
+        stop_flag: None,
         start_pos_secs,
         speed: settings.speed,
         duration_src_secs,
