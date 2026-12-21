@@ -199,6 +199,10 @@ impl InnerTubeClient {
             .timeout_connect(Duration::from_secs(6))
             .timeout(Duration::from_secs(15))
             .build();
+        Self::with_agent(auth, agent)
+    }
+
+    pub fn with_agent(auth: Option<CookieAuth>, agent: ureq::Agent) -> Self {
         InnerTubeClient {
             agent,
             client_version: DEFAULT_CLIENT_VERSION.to_string(),
@@ -209,6 +213,11 @@ impl InnerTubeClient {
             url_cache: Mutex::new(UrlTtlCache::default()),
             circuit_threshold: 3,
         }
+    }
+
+    /// Clone the underlying shared `ureq::Agent` (reuses TLS root certs + pool).
+    pub fn shared_agent(&self) -> ureq::Agent {
+        self.agent.clone()
     }
 
     pub fn with_rate_limit(mut self, min_interval: Duration, jitter_max_ms: u64) -> Self {
@@ -675,6 +684,20 @@ pub fn fetch_lrclib_lyrics(
     artist: Option<&str>,
     duration_secs: Option<i64>,
 ) -> Option<LyricsResult> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build();
+    fetch_lrclib_lyrics_with_agent(&agent, title, artist, duration_secs)
+}
+
+/// Shared-agent variant so `deckd` never allocates a second TLS cert store.
+pub fn fetch_lrclib_lyrics_with_agent(
+    agent: &ureq::Agent,
+    title: &str,
+    artist: Option<&str>,
+    duration_secs: Option<i64>,
+) -> Option<LyricsResult> {
     let clean_title = title.trim();
     if clean_title.is_empty() {
         return None;
@@ -690,12 +713,9 @@ pub fn fetch_lrclib_lyrics(
     if let Some(d) = duration_secs.filter(|d| *d > 0) {
         url.push_str(&format!("&duration={d}"));
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .build();
     let resp = agent
         .get(&url)
+        .timeout(Duration::from_secs(4))
         .set("User-Agent", "deck/0.1 (local music client)")
         .call()
         .ok()?;
@@ -712,6 +732,8 @@ pub fn fetch_lrclib_lyrics(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    drop(val);
+    release_unused_heap();
     if synced.is_none() && plain.is_none() {
         return None;
     }

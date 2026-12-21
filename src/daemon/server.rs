@@ -971,12 +971,16 @@ impl Reducer {
         let vid = track.source_id.clone();
         self.enrich_in_flight.push(vid.clone());
         let tx = self.req_tx.clone();
+        let shared_agent = self.yt.shared_agent();
         std::thread::Builder::new()
             .name("deck-enrich".to_string())
             .spawn(move || {
-                let client = crate::ytmusic::InnerTubeClient::new(None);
+                let client = crate::ytmusic::InnerTubeClient::with_agent(None, shared_agent);
                 if let Ok(enriched) = client.fetch_track_metadata(&vid) {
+                    crate::ytmusic::release_unused_heap();
                     let _ = tx.send(Msg::EnrichedTrack(enriched));
+                } else {
+                    crate::ytmusic::release_unused_heap();
                 }
             })
             .ok();
@@ -1963,11 +1967,14 @@ impl Reducer {
                                     });
                             if let Some((title, artist, dur)) = meta {
                                 if title != v {
-                                    if let Some(lrc) = crate::ytmusic::fetch_lrclib_lyrics(
-                                        &title,
-                                        artist.as_deref(),
-                                        dur,
-                                    ) {
+                                    if let Some(lrc) =
+                                        crate::ytmusic::fetch_lrclib_lyrics_with_agent(
+                                            &self.yt.shared_agent(),
+                                            &title,
+                                            artist.as_deref(),
+                                            dur,
+                                        )
+                                    {
                                         if lrc.synced_lrc.is_some() {
                                             lyr.synced_lrc = lrc.synced_lrc;
                                         }

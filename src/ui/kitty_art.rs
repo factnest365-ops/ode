@@ -94,10 +94,11 @@ pub fn preferred_transmit_mode() -> TransmitMode {
     }
 }
 
-/// Ensure a compact `256px` PNG exists in the disk cache for `url`.
+/// Ensure a compact `128px` PNG exists in the disk cache for `url` (~20–35 KB,
+/// sharp inside a 10×5 terminal cell slot and ~5× faster to transmit inline).
 pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
     let cache = ArtworkCache::new(cache_root, DEFAULT_ART_CACHE_BYTES);
-    let png_path = cache.dir().join(format!("{}.png", stable_hash(url)));
+    let png_path = cache.dir().join(format!("{}_128.png", stable_hash(url)));
     if png_path.is_file() {
         return Ok(png_path);
     }
@@ -110,7 +111,7 @@ pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
                 "format",
                 "png",
                 "-Z",
-                "256",
+                "128",
                 &raw_path.to_string_lossy(),
                 "--out",
                 &png_path.to_string_lossy(),
