@@ -36,6 +36,7 @@ enum Msg {
         params: Value,
         reply: Sender<Value>,
     },
+    EnrichedTrack(Track),
     #[allow(dead_code)]
     Shutdown,
 }
@@ -134,6 +135,49 @@ enum NowPlayingUpdate {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct RunLoopHandle(*mut std::ffi::c_void);
+#[cfg(target_os = "macos")]
+unsafe impl Send for RunLoopHandle {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for RunLoopHandle {}
+
+#[cfg(target_os = "macos")]
+impl RunLoopHandle {
+    fn current() -> Self {
+        extern "C" {
+            fn CFRunLoopGetCurrent() -> *mut std::ffi::c_void;
+            fn CFRetain(cf: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        unsafe { RunLoopHandle(CFRetain(CFRunLoopGetCurrent())) }
+    }
+    fn stop(&self) {
+        extern "C" {
+            fn CFRunLoopStop(rl: *mut std::ffi::c_void);
+            fn CFRunLoopWakeUp(rl: *mut std::ffi::c_void);
+        }
+        unsafe {
+            CFRunLoopStop(self.0);
+            CFRunLoopWakeUp(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for RunLoopHandle {
+    fn drop(&mut self) {
+        extern "C" {
+            fn CFRelease(cf: *mut std::ffi::c_void);
+        }
+        unsafe {
+            if !self.0.is_null() {
+                CFRelease(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn pump_macos_runloop(seconds: f64) {
     extern "C" {
         static kCFRunLoopDefaultMode: *const std::ffi::c_void;
@@ -144,13 +188,38 @@ fn pump_macos_runloop(seconds: f64) {
         ) -> i32;
     }
     unsafe {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 0);
+        // return_after_source_handled=1 wakes immediately on media key / CFRunLoopStop
+        // while keeping idle wakeups near 0/sec.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 1);
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone)]
+struct RunLoopHandle;
+#[cfg(not(target_os = "macos"))]
+impl RunLoopHandle {
+    fn current() -> Self {
+        RunLoopHandle
+    }
+    fn stop(&self) {}
 }
 
 #[cfg(not(target_os = "macos"))]
 fn pump_macos_runloop(seconds: f64) {
     std::thread::sleep(Duration::from_secs_f64(seconds.max(0.01)));
+}
+
+#[derive(Clone)]
+struct NowPlayingSender {
+    tx: Sender<NowPlayingUpdate>,
+    rl: RunLoopHandle,
+}
+impl NowPlayingSender {
+    fn send(&self, upd: NowPlayingUpdate) {
+        let _ = self.tx.send(upd);
+        self.rl.stop();
+    }
 }
 
 struct PrefetchDone {
@@ -191,7 +260,9 @@ struct Reducer {
     yt: crate::ytmusic::InnerTubeClient,
     active_radio_seed: Option<String>,
     active_mood: Option<String>,
-    np_tx: Sender<NowPlayingUpdate>,
+    np_tx: NowPlayingSender,
+    req_tx: Sender<Msg>,
+    enrich_in_flight: Vec<String>,
 }
 
 impl Reducer {
@@ -355,14 +426,14 @@ impl Reducer {
         self.app.position_secs = pos;
         self.pending_next = None;
         self.prefetched_for = None;
-        let _ = self.np_tx.send(NowPlayingUpdate::Metadata {
+        self.np_tx.send(NowPlayingUpdate::Metadata {
             title: item.track.title.clone(),
             artist: item.track.artist.clone(),
             album: item.track.album.clone(),
             duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
             cover_url: item.track.artwork_url.clone(),
         });
-        let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+        self.np_tx.send(NowPlayingUpdate::Playback {
             playing: true,
             pos_secs: Some(pos),
         });
@@ -617,7 +688,7 @@ impl Reducer {
                 self.backend.stop();
                 self.app.state = PlayState::Stopped;
                 self.app.position_secs = 0.0;
-                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                self.np_tx.send(NowPlayingUpdate::Playback {
                     playing: false,
                     pos_secs: Some(0.0),
                 });
@@ -821,14 +892,14 @@ impl Reducer {
                 self.persist();
                 if let Some(item) = self.app.current_item() {
                     let item = item.clone();
-                    let _ = self.np_tx.send(NowPlayingUpdate::Metadata {
+                    self.np_tx.send(NowPlayingUpdate::Metadata {
                         title: item.track.title.clone(),
                         artist: item.track.artist.clone(),
                         album: item.track.album.clone(),
                         duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
                         cover_url: item.track.artwork_url.clone(),
                     });
-                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                    self.np_tx.send(NowPlayingUpdate::Playback {
                         playing: true,
                         pos_secs: Some(0.0),
                     });
@@ -883,8 +954,110 @@ impl Reducer {
         false
     }
 
+    fn maybe_enrich_track(&mut self, track: &Track) {
+        if track.is_local() {
+            return;
+        }
+        // Only enrich bare stub tracks (e.g. from `deck play <id|url>`).
+        let is_bare = track.title == track.source_id && track.artist.is_none();
+        if !is_bare
+            || self
+                .enrich_in_flight
+                .iter()
+                .any(|id| id == &track.source_id)
+        {
+            return;
+        }
+        let vid = track.source_id.clone();
+        self.enrich_in_flight.push(vid.clone());
+        let tx = self.req_tx.clone();
+        std::thread::Builder::new()
+            .name("deck-enrich".to_string())
+            .spawn(move || {
+                let client = crate::ytmusic::InnerTubeClient::new(None);
+                if let Ok(enriched) = client.fetch_track_metadata(&vid) {
+                    let _ = tx.send(Msg::EnrichedTrack(enriched));
+                }
+            })
+            .ok();
+    }
+
+    fn apply_enriched_track(&mut self, enriched: Track) {
+        self.enrich_in_flight.retain(|id| id != &enriched.source_id);
+        let _ = self.db.upsert_track(&enriched);
+        let mut touched = false;
+        let mut touched_current = false;
+        for item in &mut self.app.queue {
+            if item.track.source_id == enriched.source_id {
+                item.track = enriched.clone();
+                touched = true;
+                if self.app.current_item_id == Some(item.item_id) {
+                    touched_current = true;
+                }
+            }
+        }
+        if touched {
+            self.persist();
+            self.emit_queue_updated();
+        }
+        if touched_current {
+            self.np_tx.send(NowPlayingUpdate::Metadata {
+                title: enriched.title.clone(),
+                artist: enriched.artist.clone(),
+                album: enriched.album.clone(),
+                duration_secs: enriched.duration_secs.map(|d| d.max(0) as u64),
+                cover_url: enriched.artwork_url.clone(),
+            });
+            self.emit(
+                "track_changed",
+                json!({
+                    "item_id": self.app.current_item_id,
+                    "track": Self::track_json(&enriched),
+                    "position_secs": self.current_position(),
+                }),
+            );
+            self.emit_state();
+        }
+    }
+
     fn track_from_input(&self, input: &str) -> Result<Track, Fail> {
         track_from_input(input)
+    }
+
+    /// Resolve URL/ID/local file directly, OR fall back to `kew`-style top ATV song search.
+    fn resolve_input_or_query(&self, input: &str) -> Result<Track, Fail> {
+        let trimmed = input.trim();
+        if let Ok(t) = self.track_from_input(trimmed) {
+            return Ok(t);
+        }
+        // Reject bare playlist URLs explicitly instead of searching for URL text.
+        if trimmed.contains("http://") || trimmed.contains("https://") || trimmed.contains("list=")
+        {
+            return Err(Fail::new(
+                "invalid_argument",
+                format!(
+                    "unsupported URL (expected a video URL, video id, local path, or search query): {}",
+                    crate::redact::redact(trimmed)
+                ),
+                false,
+            ));
+        }
+        if trimmed.is_empty() {
+            return Err(Fail::new(
+                "invalid_argument",
+                "empty track input".to_string(),
+                false,
+            ));
+        }
+        let hits = self
+            .yt
+            .search_songs(trimmed, 5)
+            .map_err(|e| Fail::new(e.code(), e.message(), e.retryable()))?;
+        hits.iter()
+            .find(|t| t.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_ATV"))
+            .or_else(|| hits.first())
+            .cloned()
+            .ok_or_else(|| Fail::new("not_found", format!("no song found for '{trimmed}'"), false))
     }
 
     fn do_pause(&mut self) -> Value {
@@ -898,7 +1071,7 @@ impl Reducer {
         } else {
             PlayState::Stopped
         };
-        let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+        self.np_tx.send(NowPlayingUpdate::Playback {
             playing: false,
             pos_secs: Some(self.app.position_secs),
         });
@@ -924,7 +1097,7 @@ impl Reducer {
             match self.backend.resume() {
                 Ok(()) => {
                     self.app.state = PlayState::Playing;
-                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                    self.np_tx.send(NowPlayingUpdate::Playback {
                         playing: true,
                         pos_secs: Some(self.app.position_secs),
                     });
@@ -1013,9 +1186,10 @@ impl Reducer {
                 let input = params.get("input").and_then(|v| v.as_str());
                 match input {
                     None => self.do_resume(),
-                    Some(inp) => match self.track_from_input(inp) {
+                    Some(inp) => match self.resolve_input_or_query(inp) {
                         Ok(track) => {
                             let _ = self.db.upsert_track(&track);
+                            self.maybe_enrich_track(&track);
                             self.finish_history(0.0, true);
                             let _item = self.app.add_item(track, "agent", false);
                             self.audit("play", &format!("input={}", crate::redact::redact(inp)));
@@ -1047,7 +1221,7 @@ impl Reducer {
                 self.backend.stop();
                 self.app.state = PlayState::Stopped;
                 self.app.position_secs = 0.0;
-                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                self.np_tx.send(NowPlayingUpdate::Playback {
                     playing: false,
                     pos_secs: Some(0.0),
                 });
@@ -1260,9 +1434,10 @@ impl Reducer {
                     .get("next")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match self.track_from_input(input) {
+                match self.resolve_input_or_query(input) {
                     Ok(track) => {
                         let _ = self.db.upsert_track(&track);
+                        self.maybe_enrich_track(&track);
                         let item = self.app.add_item(track, "agent", next);
                         self.audit("queue_add", input);
                         self.persist();
@@ -1300,7 +1475,7 @@ impl Reducer {
                                         if was_current {
                                             self.app.state = PlayState::Stopped;
                                             self.app.position_secs = 0.0;
-                                            let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                                            self.np_tx.send(NowPlayingUpdate::Playback {
                                                 playing: false,
                                                 pos_secs: Some(0.0),
                                             });
@@ -1352,7 +1527,7 @@ impl Reducer {
                     self.cancel_pending_load("queue cleared");
                     self.finish_history(0.0, true);
                     self.backend.stop();
-                    let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                    self.np_tx.send(NowPlayingUpdate::Playback {
                         playing: false,
                         pos_secs: Some(0.0),
                     });
@@ -1657,7 +1832,7 @@ impl Reducer {
                                 self.finish_history(0.0, true);
                                 self.backend.stop();
                                 self.app.clear(false);
-                                let _ = self.np_tx.send(NowPlayingUpdate::Playback {
+                                self.np_tx.send(NowPlayingUpdate::Playback {
                                     playing: false,
                                     pos_secs: Some(0.0),
                                 });
@@ -1756,23 +1931,59 @@ impl Reducer {
                         if let Ok(Some(cached)) =
                             crate::ytmusic::sync::read_cached_lyrics(self.db.conn(), &tid)
                         {
-                            return (
-                                Some(ok(
-                                    json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
-                                )),
-                                false,
-                            );
-                        }
-                        match self.yt.lyrics(&v) {
-                            Ok(lyr) => {
-                                let _ =
-                                    crate::ytmusic::sync::cache_lyrics(self.db.conn(), &tid, &lyr);
-                                ok(
-                                    json!({"video_id": v, "cached": false, "synced_lrc": lyr.synced_lrc, "plain_text": lyr.plain_text}),
-                                )
+                            if cached.synced_lrc.is_some() {
+                                return (
+                                    Some(ok(
+                                        json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
+                                    )),
+                                    false,
+                                );
                             }
-                            Err(e) => err(e.code(), &e.message(), e.retryable()),
                         }
+                        let mut lyr =
+                            self.yt
+                                .lyrics(&v)
+                                .unwrap_or(crate::ytmusic::parse::LyricsResult {
+                                    synced_lrc: None,
+                                    plain_text: None,
+                                });
+                        // Fallback to LRCLIB when YT Music only has plain (or no) lyrics.
+                        if lyr.synced_lrc.is_none() {
+                            let meta =
+                                self.app
+                                    .queue
+                                    .iter()
+                                    .find(|q| q.track.source_id == v)
+                                    .map(|q| {
+                                        (
+                                            q.track.title.clone(),
+                                            q.track.artist.clone(),
+                                            q.track.duration_secs,
+                                        )
+                                    });
+                            if let Some((title, artist, dur)) = meta {
+                                if title != v {
+                                    if let Some(lrc) = crate::ytmusic::fetch_lrclib_lyrics(
+                                        &title,
+                                        artist.as_deref(),
+                                        dur,
+                                    ) {
+                                        if lrc.synced_lrc.is_some() {
+                                            lyr.synced_lrc = lrc.synced_lrc;
+                                        }
+                                        if lyr.plain_text.is_none() {
+                                            lyr.plain_text = lrc.plain_text;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if lyr.synced_lrc.is_some() || lyr.plain_text.is_some() {
+                            let _ = crate::ytmusic::sync::cache_lyrics(self.db.conn(), &tid, &lyr);
+                        }
+                        ok(
+                            json!({"video_id": v, "cached": false, "synced_lrc": lyr.synced_lrc, "plain_text": lyr.plain_text}),
+                        )
                     }
                     None => err("not_found", "no track video id available for lyrics", false),
                 }
@@ -2194,20 +2405,71 @@ fn track_from_input(input: &str) -> Result<Track, Fail> {
 }
 
 fn rss_for(daemon_pid: u32, decoder_pids: &[i32]) -> (i64, i64) {
+    #[cfg(target_os = "macos")]
     fn read_kb(pid: i32) -> i64 {
         if pid <= 0 {
             return 0;
         }
-        let out = std::process::Command::new("/bin/ps")
-            .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(0),
-            _ => 0,
+        // In-process Mach proc_pidinfo(PROC_PIDTASKINFO): ~1 µs, zero fork/exec energy spike.
+        const PROC_PIDTASKINFO: libc::c_int = 4;
+        extern "C" {
+            fn proc_pidinfo(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                arg: u64,
+                buffer: *mut libc::c_void,
+                buffersize: libc::c_int,
+            ) -> libc::c_int;
         }
+        #[repr(C)]
+        struct ProcTaskInfo {
+            pti_virtual_size: u64,
+            pti_resident_size: u64,
+            pti_total_user: u64,
+            pti_total_system: u64,
+            pti_threads_user: u64,
+            pti_threads_system: u64,
+            pti_policy: i32,
+            pti_faults: i32,
+            pti_pageins: i32,
+            pti_cow_faults: i32,
+            pti_messages_sent: i32,
+            pti_messages_received: i32,
+            pti_syscalls_mach: i32,
+            pti_syscalls_unix: i32,
+            pti_csw: i32,
+            pti_threadnum: i32,
+            pti_numrunning: i32,
+            pti_priority: i32,
+        }
+        let mut info = std::mem::MaybeUninit::<ProcTaskInfo>::zeroed();
+        let sz = std::mem::size_of::<ProcTaskInfo>() as libc::c_int;
+        let ret = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr() as *mut libc::c_void,
+                sz,
+            )
+        };
+        if ret == sz {
+            let info = unsafe { info.assume_init() };
+            (info.pti_resident_size / 1024) as i64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn read_kb(pid: i32) -> i64 {
+        if pid <= 0 {
+            return 0;
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/statm"))
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<i64>().ok())
+            .map(|pages| pages * 4)
+            .unwrap_or(0)
     }
     let daemon = read_kb(daemon_pid as i32);
     let decoder: i64 = decoder_pids.iter().map(|p| read_kb(*p)).sum();
@@ -2273,7 +2535,7 @@ fn handle_conn(
             return;
         }
         loop {
-            match rx.recv_timeout(Duration::from_millis(500)) {
+            match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(ev_line) => {
                     touch(&activity);
                     if writeln!(writer, "{ev_line}").is_err() || writer.flush().is_err() {
@@ -2365,7 +2627,9 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
         UnixListener::bind(paths.socket_path()).map_err(|e| format!("cannot bind socket: {e}"))?;
     std::fs::set_permissions(paths.socket_path(), std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot chmod socket: {e}"))?;
-    listener.set_nonblocking(true).ok();
+    // Keep accept() blocking so idle CPU wakeups are literally 0/sec.
+    // On shutdown we connect once to self-wake the accept thread.
+    let _ = listener.set_nonblocking(false);
 
     crate::config::append_log(
         &paths,
@@ -2397,8 +2661,14 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     let yt = crate::ytmusic::InnerTubeClient::new(cookie_auth);
     // Keep NowPlayingBridge on the main thread so macOS MPRemoteCommandCenter
     // (F8 / Play-Pause / Next / Prev / AirPods) receives CFRunLoop callbacks!
-    let mut now_playing = crate::media::NowPlayingBridge::new();
-    let (np_tx, np_rx) = channel::<NowPlayingUpdate>();
+    let main_rl = RunLoopHandle::current();
+    let media_rl = main_rl.clone();
+    let mut now_playing = crate::media::NowPlayingBridge::with_waker(move || media_rl.stop());
+    let (raw_np_tx, np_rx) = channel::<NowPlayingUpdate>();
+    let np_tx = NowPlayingSender {
+        tx: raw_np_tx,
+        rl: main_rl.clone(),
+    };
 
     // Opt-in localhost-only HTTP/1.1 API (off by default unless DECK_HTTP_PORT is set).
     let http_srv = std::env::var("DECK_HTTP_PORT")
@@ -2435,6 +2705,9 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             crate::daemon::http::start_http_server(port, tok, rpc_fn, ev_fn).ok()
         });
 
+    let reducer_rl = main_rl.clone();
+    let reducer_sock = paths.socket_path();
+    let reducer_req_tx = req_tx.clone();
     let reducer_handle = std::thread::spawn(move || {
         let mut reducer = Reducer {
             db,
@@ -2455,12 +2728,26 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             active_radio_seed: None,
             active_mood: None,
             np_tx,
+            req_tx: reducer_req_tx,
+            enrich_in_flight: Vec::new(),
         };
+        // Auto-enrich restored bare current track on boot (e.g. raw video ID).
+        if let Some(cur) = reducer.app.current_item().map(|q| q.track.clone()) {
+            reducer.maybe_enrich_track(&cur);
+        }
         loop {
             let wait_ms = if reducer.pending_load.is_some() {
                 25
+            } else if reducer.app.state == PlayState::Playing {
+                400
+            } else if reducer.hub.subscriber_count() == 0 {
+                // Sleep cleanly up to the idle-timeout deadline (max 30 s) when paused/stopped.
+                let last = reducer.last_activity_ms.load(Ordering::Relaxed);
+                let timeout_ms = reducer.idle_timeout_secs.saturating_mul(1000);
+                let elapsed = now_millis().saturating_sub(last);
+                timeout_ms.saturating_sub(elapsed).clamp(100, 30_000)
             } else {
-                200
+                30_000
             };
             match req_rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(Msg::Request {
@@ -2474,12 +2761,19 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     }
                     if shutdown_after {
                         reducer_shutdown.store(true, Ordering::Relaxed);
+                        reducer_rl.stop();
+                        let _ = UnixStream::connect(&reducer_sock);
                         break;
                     }
                     if reducer.tick() {
                         reducer_shutdown.store(true, Ordering::Relaxed);
+                        reducer_rl.stop();
+                        let _ = UnixStream::connect(&reducer_sock);
                         break;
                     }
+                }
+                Ok(Msg::EnrichedTrack(track)) => {
+                    reducer.apply_enriched_track(track);
                 }
                 Ok(Msg::Shutdown) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -2488,6 +2782,8 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     }
                     if reducer.tick() {
                         reducer_shutdown.store(true, Ordering::Relaxed);
+                        reducer_rl.stop();
+                        let _ = UnixStream::connect(&reducer_sock);
                         break;
                     }
                 }
@@ -2505,22 +2801,22 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     let accept_sd = shutdown.clone();
     let accept_act = activity.clone();
     let accept_handle = std::thread::spawn(move || loop {
-        if accept_sd.load(Ordering::Relaxed) {
-            break;
-        }
         match listener.accept() {
             Ok((stream, _)) => {
+                if accept_sd.load(Ordering::Relaxed) {
+                    break;
+                }
                 let tx = accept_tx.clone();
                 let h = accept_hub.clone();
                 let sd = accept_sd.clone();
                 let act = accept_act.clone();
                 std::thread::spawn(move || handle_conn(stream, tx, h, sd, act));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(40));
-            }
             Err(_) => {
-                std::thread::sleep(Duration::from_millis(40));
+                if accept_sd.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     });
@@ -2568,10 +2864,12 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                 reply: reply_tx,
             });
         }
-        pump_macos_runloop(0.05);
+        pump_macos_runloop(30.0);
     }
 
     hub.closed.store(true, Ordering::Relaxed);
+    hub.subs.lock().unwrap().clear();
+    let _ = UnixStream::connect(paths.socket_path());
     drop(http_srv);
     drop(req_tx);
     let _ = accept_handle.join();

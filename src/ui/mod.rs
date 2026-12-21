@@ -167,7 +167,13 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let use_kitty_art = kitty_art::supports_kitty_graphics();
     let cache_dir = paths.cache_dir.clone();
     let mut last_art_url: Option<String> = None;
-    let mut pending_art: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> = None;
+    let mut cached_art_path: Option<(String, std::path::PathBuf)> = None;
+    let mut last_art_state: Option<(String, u16, u16, u16)> = None;
+    let mut art_visible = false;
+    let mut pending_art: Option<(
+        String,
+        std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    )> = None;
 
     enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
@@ -315,7 +321,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
 
-            if use_kitty_art && drew_size.0 >= 110 && drew_size.1 >= 30 {
+            if use_kitty_art {
+                let modal_open = state.palette_open || state.help_open || state.inspect_proposal;
+                let can_show = drew_size.0 >= 110 && drew_size.1 >= 30 && !modal_open;
                 let cur_url = state
                     .current
                     .as_ref()
@@ -323,41 +331,57 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 if cur_url != last_art_url {
                     last_art_url = cur_url.clone();
                     pending_art = None;
-                    if let Some(u) = cur_url {
+                    cached_art_path = None;
+                    last_art_state = None;
+                    if let Some(u) = cur_url.clone() {
                         let (atx, arx) = std::sync::mpsc::channel();
                         let cd = cache_dir.clone();
+                        let u_bg = u.clone();
                         std::thread::spawn(move || {
-                            let _ = atx.send(kitty_art::ensure_art_png(&cd, &u).ok());
+                            let _ = atx.send(kitty_art::ensure_art_png(&cd, &u_bg).ok());
                         });
-                        pending_art = Some(arx);
-                    } else {
+                        pending_art = Some((u, arx));
+                    } else if art_visible {
                         kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
+                        art_visible = false;
                     }
                 }
-                if let Some(arx) = &pending_art {
+                if let Some((u, arx)) = &pending_art {
                     if let Ok(opt_path) = arx.try_recv() {
+                        let key = u.clone();
                         pending_art = None;
                         if let Some(p) = opt_path {
-                            let row = if state.pending_proposals.is_empty() {
-                                2
-                            } else {
-                                5
-                            };
-                            kitty_art::emit_kitty_art(
-                                terminal.backend_mut(),
-                                &p,
-                                3,
-                                row,
-                                10,
-                                5,
-                                777,
-                            );
+                            cached_art_path = Some((key, p));
                         }
+                    }
+                }
+                if !can_show {
+                    if art_visible {
+                        kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
+                        art_visible = false;
+                        last_art_state = None;
+                    }
+                } else if let Some((url, path)) = &cached_art_path {
+                    let row = if state.pending_proposals.is_empty() {
+                        2
+                    } else {
+                        5
+                    };
+                    let want = (url.clone(), row, drew_size.0, drew_size.1);
+                    if last_art_state.as_ref() != Some(&want) {
+                        kitty_art::emit_kitty_art(terminal.backend_mut(), path, 3, row, 10, 5, 777);
+                        last_art_state = Some(want);
+                        art_visible = true;
                     }
                 }
             }
 
-            if event::poll(Duration::from_millis(80)).map_err(|e| e.to_string())? {
+            let poll_ms = if state.state == crate::types::PlayState::Playing {
+                250
+            } else {
+                500
+            };
+            if event::poll(Duration::from_millis(poll_ms)).map_err(|e| e.to_string())? {
                 if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
                     if handle_key(&mut state, paths, &action_tx, key) {
                         break;

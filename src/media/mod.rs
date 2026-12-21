@@ -139,6 +139,13 @@ pub struct NowPlayingBridge {
 
 impl NowPlayingBridge {
     pub fn new() -> Self {
+        Self::with_waker(|| {})
+    }
+
+    pub fn with_waker<F>(wake: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
         let (tx, rx) = channel();
         let disabled = std::env::var("DECK_NO_MEDIA_KEYS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -165,6 +172,7 @@ impl NowPlayingBridge {
                     };
                     if let Some(m) = mapped {
                         let _ = tx.send(m);
+                        wake();
                     }
                 });
                 if attach.is_ok() {

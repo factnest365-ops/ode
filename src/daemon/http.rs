@@ -227,7 +227,7 @@ fn handle_conn(
             let _ = writer.flush();
             let rx = subscribe_events();
             while !stop.load(Ordering::Relaxed) {
-                match rx.recv_timeout(Duration::from_millis(500)) {
+                match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(line) => {
                         let safe = redact(&line);
                         if writer.write_all(safe.as_bytes()).is_err()

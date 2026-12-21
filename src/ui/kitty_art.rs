@@ -1,19 +1,38 @@
-//! Native Kitty / Ghostty (`libghostty`) Graphics Protocol album art renderer.
+//! Native Kitty Graphics Protocol album art renderer for **Ghostty (`libghostty`)**,
+//! **Herdr**, **Orca**, and **Kitty** (explicitly no tmux DCS hacks).
 //!
-//! Uses `t=f,f=100` (direct PNG file transmission) from the 50 MB LRU disk
-//! cache (`~/.cache/deck/art/`) so decoded image RAM inside `deck` is **0 MB**.
-//! Automatically disabled over SSH or on terminals without Kitty graphics.
+//! - Native standalone Ghostty / Kitty: uses `t=f,f=100` (local PNG file path, 0 bytes inline).
+//! - Embedded `libghostty` / Herdr / Orca: uses chunked `t=d,f=100` (4096-byte base64 chunks)
+//!   so sandboxed/embedded terminals render reliably with `q=2` quiet suppression.
+//! - Clear uses `d=I` (capital `I`) so GPU/decoded image memory is freed on exit/track change.
+//! - Automatically disabled over SSH or on terminals without Kitty graphics.
 
 use crate::media::{is_ssh_session, ArtworkCache, DEFAULT_ART_CACHE_BYTES};
 use crate::types::stable_hash;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// True if this terminal supports the Kitty Graphics Protocol (Kitty, Ghostty /
-/// `libghostty`, Orca, WezTerm with kitty proto) and we are not over SSH.
-pub fn supports_kitty_graphics() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransmitMode {
+    /// `t=f` — terminal reads PNG directly from local disk cache (zero inline bytes).
+    LocalFile,
+    /// `t=d` — chunked 4096-byte base64 inline PNG (works inside `libghostty`, Orca, Herdr).
+    DirectInline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalHost {
+    Ghostty,
+    Orca,
+    Herdr,
+    Kitty,
+    Unsupported,
+}
+
+/// Detect which Kitty-graphics-capable host we are running inside (no tmux).
+pub fn detect_terminal_host() -> TerminalHost {
     if is_ssh_session() {
-        return false;
+        return TerminalHost::Unsupported;
     }
     let proto = std::env::var("ORCA_IMAGE_PROTOCOL")
         .unwrap_or_default()
@@ -24,11 +43,55 @@ pub fn supports_kitty_graphics() -> bool {
     let term = std::env::var("TERM")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    proto == "kitty"
-        || term_prog.contains("ghostty")
+
+    if proto == "kitty" || term_prog.contains("orca") {
+        return TerminalHost::Orca;
+    }
+    if term_prog.contains("herdr")
+        || std::env::var_os("HERDR").is_some()
+        || std::env::var_os("HERDR_PANE_ID").is_some()
+    {
+        return TerminalHost::Herdr;
+    }
+    if term_prog.contains("ghostty")
+        || term.contains("ghostty")
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || std::env::var_os("GHOSTTY_BIN_DIR").is_some()
+    {
+        return TerminalHost::Ghostty;
+    }
+    if std::env::var_os("KITTY_WINDOW_ID").is_some()
         || term_prog.contains("kitty")
         || term.contains("kitty")
-        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+    {
+        return TerminalHost::Kitty;
+    }
+    TerminalHost::Unsupported
+}
+
+/// True if this terminal supports the Kitty Graphics Protocol (Ghostty /
+/// `libghostty`, Herdr, Orca, Kitty) and we are not over SSH.
+pub fn supports_kitty_graphics() -> bool {
+    detect_terminal_host() != TerminalHost::Unsupported
+}
+
+/// Pick the safest, lowest-overhead transmission mode for the current host.
+/// Overridable via `DECK_ART_TRANSMIT=file|inline`.
+pub fn preferred_transmit_mode() -> TransmitMode {
+    if let Ok(ov) = std::env::var("DECK_ART_TRANSMIT") {
+        match ov.trim().to_ascii_lowercase().as_str() {
+            "file" | "f" => return TransmitMode::LocalFile,
+            "inline" | "direct" | "d" => return TransmitMode::DirectInline,
+            _ => {}
+        }
+    }
+    match detect_terminal_host() {
+        // Embedded/multiplexed terminals (Orca, Herdr) may sandbox t=f paths.
+        TerminalHost::Orca | TerminalHost::Herdr => TransmitMode::DirectInline,
+        // Native Ghostty / Kitty read the cached 256px PNG directly with 0 inline copy.
+        TerminalHost::Ghostty | TerminalHost::Kitty => TransmitMode::LocalFile,
+        TerminalHost::Unsupported => TransmitMode::DirectInline,
+    }
 }
 
 /// Ensure a compact `256px` PNG exists in the disk cache for `url`.
@@ -64,8 +127,7 @@ pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
     Ok(raw_path)
 }
 
-/// Format a Kitty Graphics Protocol escape sequence to display `png_path` at
-/// `(col, row)` (1-based) sized `cols × rows` terminal cells (`t=f,f=100`).
+/// Format a `t=f` (local file path) Kitty Graphics Protocol command.
 pub fn kitty_draw_command(
     png_path: &Path,
     col: u16,
@@ -75,16 +137,50 @@ pub fn kitty_draw_command(
     id: u32,
 ) -> String {
     let b64 = b64_encode(png_path.to_string_lossy().as_bytes());
-    // Save cursor, move, delete prior id, transmit file + place, restore cursor.
     format!(
-        "\x1b7\x1b[{row};{col}H\x1b_Ga=d,d=i,i={id},q=2\x1b\\\x1b_Ga=T,f=100,t=f,i={id},c={cols},r={rows},q=2;{b64}\x1b\\\x1b8"
+        "\x1b7\x1b[{row};{col}H\x1b_Ga=d,d=I,i={id},q=2\x1b\\\x1b_Ga=T,f=100,t=f,i={id},c={cols},r={rows},q=2;{b64}\x1b\\\x1b8"
     )
 }
 
-pub fn kitty_clear_command(id: u32) -> String {
-    format!("\x1b_Ga=d,d=i,i={id},q=2\x1b\\")
+/// Format a chunked `t=d` (4096-byte base64 inline PNG) Kitty Graphics Protocol
+/// command. Safe for Ghostty/`libghostty`, Herdr, and Orca without relying on
+/// terminal filesystem read permissions.
+pub fn kitty_draw_inline_command(
+    png_bytes: &[u8],
+    col: u16,
+    row: u16,
+    cols: u16,
+    rows: u16,
+    id: u32,
+) -> String {
+    let b64 = b64_encode(png_bytes);
+    let mut out = format!("\x1b7\x1b[{row};{col}H\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+    let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+    if chunks.is_empty() {
+        out.push_str("\x1b8");
+        return out;
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let more = if idx + 1 < chunks.len() { 1 } else { 0 };
+        let payload = std::str::from_utf8(chunk).unwrap_or("");
+        if idx == 0 {
+            out.push_str(&format!(
+                "\x1b_Ga=T,f=100,t=d,i={id},c={cols},r={rows},q=2,m={more};{payload}\x1b\\"
+            ));
+        } else {
+            out.push_str(&format!("\x1b_Gm={more};{payload}\x1b\\"));
+        }
+    }
+    out.push_str("\x1b8");
+    out
 }
 
+/// Clear placement AND free decoded image data (`d=I`) in Ghostty/Orca/Herdr/Kitty.
+pub fn kitty_clear_command(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn emit_kitty_art<W: Write>(
     w: &mut W,
     png_path: &Path,
@@ -94,7 +190,16 @@ pub fn emit_kitty_art<W: Write>(
     rows: u16,
     id: u32,
 ) {
-    let seq = kitty_draw_command(png_path, col, row, cols, rows, id);
+    let seq = match preferred_transmit_mode() {
+        TransmitMode::LocalFile => kitty_draw_command(png_path, col, row, cols, rows, id),
+        TransmitMode::DirectInline => {
+            if let Ok(bytes) = std::fs::read(png_path) {
+                kitty_draw_inline_command(&bytes, col, row, cols, rows, id)
+            } else {
+                kitty_draw_command(png_path, col, row, cols, rows, id)
+            }
+        }
+    };
     let _ = w.write_all(seq.as_bytes());
     let _ = w.flush();
 }
@@ -137,7 +242,17 @@ mod tests {
     fn encodes_base64_and_formats_kitty_sequence() {
         assert_eq!(b64_encode(b"/tmp/a.png"), "L3RtcC9hLnBuZw==");
         let seq = kitty_draw_command(Path::new("/tmp/a.png"), 3, 2, 10, 5, 42);
+        assert!(seq.contains("a=d,d=I,i=42,q=2"));
         assert!(seq.contains("a=T,f=100,t=f,i=42,c=10,r=5,q=2;L3RtcC9hLnBuZw=="));
-        assert!(kitty_clear_command(42).contains("a=d,d=i,i=42"));
+        assert!(kitty_clear_command(42).contains("a=d,d=I,i=42"));
+    }
+
+    #[test]
+    fn inline_chunks_respect_4096_limit_for_ghostty_orca_herdr() {
+        let payload = vec![0x5Au8; 5000]; // > 4096 base64 chars -> 2 chunks
+        let seq = kitty_draw_inline_command(&payload, 3, 2, 10, 5, 77);
+        assert!(seq.contains("a=T,f=100,t=d,i=77,c=10,r=5,q=2,m=1;"));
+        assert!(seq.contains("\x1b_Gm=0;"));
+        assert!(seq.ends_with("\x1b8"));
     }
 }

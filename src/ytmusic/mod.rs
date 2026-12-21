@@ -587,6 +587,29 @@ impl InnerTubeClient {
         Ok(parse_lyrics(&lyr_val))
     }
 
+    /// Enrich a bare YouTube video id with real title/artist/album/duration/artwork.
+    pub fn fetch_track_metadata(&self, video_id: &str) -> Result<Track, YtError> {
+        let val = self.post_json(
+            "next",
+            json!({
+                "videoId": video_id,
+                "playlistId": format!("RDAMVM{video_id}"),
+                "enablePersistentPlaylistPanel": true,
+                "isWatchEndpointMusicSupported": true
+            }),
+            false,
+        )?;
+        let page = parse_radio_next(&val);
+        if let Some(t) = page.tracks.into_iter().find(|t| t.source_id == video_id) {
+            return Ok(t);
+        }
+        // Fallback: search by videoId in case watch panel omitted it.
+        let hits = self.search_songs(video_id, 5)?;
+        hits.into_iter()
+            .find(|t| t.source_id == video_id)
+            .ok_or_else(|| YtError::NotFound(format!("metadata not found for '{video_id}'")))
+    }
+
     /// Direct v1 mood seed (NO taste DB/learning): searches mood query, picks
     /// the top ATV song (or uses caller `seed`), and expands YT Music radio.
     pub fn mood(
@@ -628,6 +651,74 @@ impl InnerTubeClient {
     pub fn invalidate_stream_url(&self, video_id: &str) {
         self.url_cache.lock().unwrap().remove(video_id);
     }
+}
+
+/// Minimal percent-encoder for query parameters (avoids adding a crate).
+pub fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Fetch timestamped LRC lyrics from LRCLIB as a fallback when YT Music only
+/// returns plain (unsynced) lyrics. Graceful best-effort with 4s timeout.
+pub fn fetch_lrclib_lyrics(
+    title: &str,
+    artist: Option<&str>,
+    duration_secs: Option<i64>,
+) -> Option<LyricsResult> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+    let mut url = format!(
+        "https://lrclib.net/api/get?track_name={}",
+        url_encode_component(clean_title)
+    );
+    if let Some(a) = artist.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str("&artist_name=");
+        url.push_str(&url_encode_component(a));
+    }
+    if let Some(d) = duration_secs.filter(|d| *d > 0) {
+        url.push_str(&format!("&duration={d}"));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build();
+    let resp = agent
+        .get(&url)
+        .set("User-Agent", "deck/0.1 (local music client)")
+        .call()
+        .ok()?;
+    let val: Value = resp.into_json().ok()?;
+    let synced = val
+        .get("syncedLyrics")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let plain = val
+        .get("plainLyrics")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if synced.is_none() && plain.is_none() {
+        return None;
+    }
+    Some(LyricsResult {
+        synced_lrc: synced,
+        plain_text: plain,
+    })
 }
 
 /// Hint macOS libmalloc to release freed 1-3 MB InnerTube JSON pages right away
