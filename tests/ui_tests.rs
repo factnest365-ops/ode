@@ -354,6 +354,7 @@ fn hit_map_covers_all_controls_and_lists() {
         HitTarget::NavTab(ActiveTab::ForYou),
         HitTarget::NavTab(ActiveTab::Library),
         HitTarget::Playlist(7),
+        HitTarget::NewPlaylist,
         HitTarget::RightTab(ode::ui::state::RightTab::UpNext),
         HitTarget::RightTab(ode::ui::state::RightTab::Lyrics),
         HitTarget::MoodChip(0),
@@ -372,6 +373,128 @@ fn hit_map_covers_all_controls_and_lists() {
         assert!(
             hits.find(expected).is_some(),
             "missing hit target: {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn sidebar_has_new_playlist_hit_target() {
+    use ode::ui::hit::{HitMap, HitTarget};
+    use ode::ui::render_with_hits;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    s.sidebar_open = true;
+    s.queue_rail_open = true;
+    let mut hits = HitMap::new();
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+    assert!(
+        hits.find(HitTarget::NewPlaylist).is_some(),
+        "missing NewPlaylist hit target"
+    );
+}
+
+#[test]
+fn playlist_detail_renders_tracks_and_play_all() {
+    use ode::ui::hit::{HitMap, HitTarget};
+    use ode::ui::render_with_hits;
+    use ode::ui::state::{ActivePlaylist, PlaylistTrack};
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::Playlist;
+    s.active_playlist = Some(ActivePlaylist {
+        id: 42,
+        name: "Focus Mix".into(),
+        tracks: vec![
+            PlaylistTrack {
+                id: "yt:abc".into(),
+                title: "First Track".into(),
+                artist: "Artist A".into(),
+                duration_secs: Some(200),
+                input: "abc".into(),
+            },
+            PlaylistTrack {
+                id: "yt:def".into(),
+                title: "Second Track".into(),
+                artist: "Artist B".into(),
+                duration_secs: Some(245),
+                input: "def".into(),
+            },
+        ],
+    });
+    let mut hits = HitMap::new();
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("Focus Mix"), "playlist title missing");
+    assert!(txt.contains("Play all"), "Play all missing");
+    assert!(txt.contains("First Track"), "track row missing");
+    assert!(txt.contains("Second Track"), "track row missing");
+    assert!(txt.contains("Artist A"), "artist missing");
+    assert!(
+        hits.find(HitTarget::PlaylistPlayAll).is_some(),
+        "missing Play all hit target"
+    );
+    assert!(
+        hits.find(HitTarget::PlaylistTrackRow(0)).is_some(),
+        "missing playlist track row hit target"
+    );
+}
+
+#[test]
+fn playlist_and_modal_states_never_panic_across_sizes() {
+    use ode::ui::state::{ActivePlaylist, PlaylistTrack};
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    for (w, h) in [(30, 10), (40, 12), (60, 18), (80, 24), (120, 40), (240, 70)] {
+        let mut st = sample_state();
+        st.tab = ActiveTab::Playlist;
+        st.active_playlist = Some(ActivePlaylist {
+            id: 1,
+            name: "Road Trip".into(),
+            tracks: vec![PlaylistTrack {
+                id: "yt:x".into(),
+                title: "Song".into(),
+                artist: "Band".into(),
+                duration_secs: Some(120),
+                input: "x".into(),
+            }],
+        });
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, &st, &theme)).unwrap();
+
+        let mut st2 = sample_state();
+        st2.creating_playlist = true;
+        st2.new_playlist_name = "My Mix".into();
+        let mut term2 = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term2.draw(|f| render(f, &st2, &theme)).unwrap();
+    }
+}
+
+#[test]
+fn home_view_has_no_box_soup_corners() {
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut st = sample_state();
+    st.tab = ActiveTab::NowPlaying;
+    st.sidebar_playlists = vec![ode::ui::state::PlaylistSummary {
+        id: 1,
+        name: "Chill".into(),
+        item_count: 3,
+    }];
+    let mut term = Terminal::new(TestBackend::new(120, 35)).unwrap();
+    term.draw(|f| render(f, &st, &theme)).unwrap();
+    let txt = buffer_text(&term);
+    for banned in [
+        '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '╭', '╮', '╯', '╰',
+    ] {
+        assert!(
+            !txt.contains(banned),
+            "home should not contain box-drawing char {banned:?}"
         );
     }
 }
