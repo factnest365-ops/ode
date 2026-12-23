@@ -61,6 +61,12 @@ fn parse_clen(url: &str) -> Option<u64> {
     None
 }
 
+/// True for transient HTTP statuses worth retrying (backoff + fresh agent).
+/// Permanent signed-URL failures (403/404/410) fail fast so the daemon can
+/// evict the dead URL and re-resolve a fresh one immediately.
+pub(crate) fn is_retryable_range_status(code: u16) -> bool {
+    matches!(code, 429 | 500 | 502 | 503 | 504)
+}
 /// Sliding-window `Read + Seek` adapter over HTTP byte ranges (single 256 KiB buffer).
 struct HttpRangeReader {
     agent: ureq::Agent,
@@ -124,12 +130,27 @@ impl HttpRangeReader {
                 .call()
             {
                 Ok(r) => r,
+                Err(ureq::Error::Status(code, _)) => {
+                    let err = io::Error::other(format!(
+                        "http range {range_hdr} status {code} attempt {}/{}",
+                        attempt + 1,
+                        MAX_RANGE_RETRIES
+                    ));
+                    if !is_retryable_range_status(code) || attempt + 1 == MAX_RANGE_RETRIES {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    continue;
+                }
                 Err(e) => {
                     last_err = Some(io::Error::other(format!(
                         "http range {range_hdr} attempt {}/{} failed: {e}",
                         attempt + 1,
                         MAX_RANGE_RETRIES
                     )));
+                    if attempt + 1 == MAX_RANGE_RETRIES {
+                        return Err(last_err.take().unwrap());
+                    }
                     continue;
                 }
             };
@@ -500,5 +521,21 @@ mod tests {
         head.extend_from_slice(&[0u8; 7]);
         assert_eq!(parse_opus_pre_skip(Some(&head)), 312);
         assert_eq!(parse_opus_pre_skip(None), 0);
+    }
+
+    #[test]
+    fn is_retryable_range_status() {
+        for code in [403u16, 404, 410] {
+            assert!(
+                !super::is_retryable_range_status(code),
+                "status {code} should fail fast (dead signed URL)"
+            );
+        }
+        for code in [429u16, 500, 502, 503, 504] {
+            assert!(
+                super::is_retryable_range_status(code),
+                "status {code} should be retried as transient"
+            );
+        }
     }
 }
