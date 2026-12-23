@@ -314,6 +314,7 @@ impl Reducer {
 
     fn status_data(&self) -> Value {
         let (daemon_kb, decoder_kb) = rss_for(std::process::id(), &self.backend.child_pids());
+        let daemon_fp_kb = phys_footprint_kb(std::process::id());
         let current = self.app.current_item().map(Self::item_json);
         json!({
             "state": self.app.state.as_str(),
@@ -333,6 +334,7 @@ impl Reducer {
             "pid": std::process::id(),
             "rss_kb": daemon_kb,
             "daemon_rss_kb": daemon_kb,
+            "daemon_phys_footprint_kb": daemon_fp_kb,
             "decoder_rss_kb": decoder_kb,
             "decoder_pids": self.backend.child_pids(),
             "audio_sink": std::env::var("ODE_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string()),
@@ -2824,6 +2826,52 @@ fn track_from_input(input: &str) -> Result<Track, Fail> {
         ),
         false,
     ))
+}
+
+/// True macOS physical memory footprint (`ri_phys_footprint`, excluding shared
+/// frameworks and reclaimable Image IO / malloc cache). Matches `footprint <pid>`.
+fn phys_footprint_kb(pid: u32) -> i64 {
+    #[cfg(target_os = "macos")]
+    {
+        const RUSAGE_INFO_V2: libc::c_int = 2;
+        const RUSAGE_INFO_V2_SIZE: usize = 160;
+        const RI_PHYS_FOOTPRINT_OFFSET: usize = 72;
+        extern "C" {
+            fn proc_pid_rusage(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                buffer: *mut libc::c_void,
+            ) -> libc::c_int;
+        }
+        let mut buf = [0u8; RUSAGE_INFO_V2_SIZE];
+        let ret = unsafe {
+            proc_pid_rusage(
+                pid as libc::c_int,
+                RUSAGE_INFO_V2,
+                buf.as_mut_ptr() as *mut libc::c_void,
+            )
+        };
+        if ret == 0 {
+            let bytes = u64::from_ne_bytes([
+                buf[RI_PHYS_FOOTPRINT_OFFSET],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 1],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 2],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 3],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 4],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 5],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 6],
+                buf[RI_PHYS_FOOTPRINT_OFFSET + 7],
+            ]);
+            (bytes / 1024) as i64
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (kb, _) = rss_for(pid, &[]);
+        kb
+    }
 }
 
 fn rss_for(daemon_pid: u32, decoder_pids: &[i32]) -> (i64, i64) {

@@ -8,6 +8,7 @@
 //!   Bottom deck (3): Full-width timeline scrubber + transport controls (⏮ ▶/❚❚ ⏭, track, ♥ ✕ ⇆ ↻ 80%)
 
 use crate::types::PlayState;
+use crate::ui::hit::{HitMap, HitTarget};
 use crate::ui::state::{format_duration, ActiveTab, RightTab, UiState, MOOD_CHIPS};
 use crate::ui::theme::{origin_label, play_state_lamp, Theme};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -231,6 +232,14 @@ pub fn right_tab_hit(area: Rect, state: &UiState, col: u16, row: u16) -> Option<
 }
 
 pub fn render(frame: &mut Frame, state: &UiState, theme: &Theme) {
+    let mut hits = HitMap::new();
+    render_with_hits(frame, state, theme, &mut hits);
+}
+
+/// Primary render entry point that also populates `hits` with the exact drawn
+/// `Rect` of every interactive element (zero coordinate duplication).
+pub fn render_with_hits(frame: &mut Frame, state: &UiState, theme: &Theme, hits: &mut HitMap) {
+    hits.clear();
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_base).fg(theme.fg)),
@@ -238,7 +247,7 @@ pub fn render(frame: &mut Frame, state: &UiState, theme: &Theme) {
     );
 
     let (top_area, banner_area, body_area, deck_area) = root_regions(area, state);
-    render_top_bar(frame, top_area, area, state, theme);
+    render_top_bar(frame, top_area, area, state, theme, hits);
     if let Some(ba) = banner_area {
         render_approval_banner(frame, ba, state, theme);
     }
@@ -247,27 +256,37 @@ pub fn render(frame: &mut Frame, state: &UiState, theme: &Theme) {
     let cols = body_cols(body_area, state);
 
     if let Some(sb) = cols.sidebar {
-        render_sidebar(frame, sb, state, theme);
+        render_sidebar(frame, sb, state, theme, hits);
     }
-    render_center_stage(frame, cols.center, wide, state, theme);
+    render_center_stage(frame, cols.center, wide, state, theme, hits);
     if let Some(rp) = cols.right {
-        render_right_panel(frame, rp, state, theme);
+        render_right_panel(frame, rp, state, theme, hits);
     } else if !wide && state.queue_drawer_open {
-        render_queue_drawer(frame, body_area, state, theme);
+        render_queue_drawer(frame, body_area, state, theme, hits);
     }
 
-    render_player_deck(frame, deck_area, state, theme);
+    render_player_deck(frame, deck_area, state, theme, hits);
 
     if state.inspect_proposal {
+        hits.push(area, HitTarget::OverlayClose);
         render_proposal_modal(frame, area, state, theme);
     } else if state.palette_open {
-        render_palette(frame, area, state, theme);
+        hits.push(area, HitTarget::OverlayClose);
+        render_palette(frame, area, state, theme, hits);
     } else if state.help_open {
+        hits.push(area, HitTarget::OverlayClose);
         render_help(frame, area, theme);
     }
 }
 
-fn render_top_bar(frame: &mut Frame, area: Rect, full: Rect, state: &UiState, theme: &Theme) {
+fn render_top_bar(
+    frame: &mut Frame,
+    area: Rect,
+    full: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     if area.height == 0 {
         return;
     }
@@ -318,12 +337,23 @@ fn render_top_bar(frame: &mut Frame, area: Rect, full: Rect, state: &UiState, th
         Paragraph::new(brand_line),
         Rect::new(bar.x, bar.y, 10.min(bar.width), 1),
     );
+    hits.push(
+        Rect::new(bar.x, bar.y, 4.min(bar.width), 1),
+        HitTarget::ToggleSidebar,
+    );
+    if bar.width > 4 {
+        hits.push(
+            Rect::new(bar.x + 4, bar.y, 6.min(bar.width - 4), 1),
+            HitTarget::NavTab(ActiveTab::NowPlaying),
+        );
+    }
 
     // Center: persistent search bar (clickable or `/`)
     let search_x = bar.x + 11;
     let search_w = right_x.saturating_sub(search_x + 2);
     if search_w >= 18 {
         let search_rect = Rect::new(search_x, bar.y, search_w, 1);
+        hits.push(search_rect, HitTarget::FocusSearch);
         let bg = if state.browse_editing {
             theme.bg_raise
         } else {
@@ -367,6 +397,13 @@ fn render_top_bar(frame: &mut Frame, area: Rect, full: Rect, state: &UiState, th
         Paragraph::new(right_line),
         Rect::new(right_x, bar.y, right_w.min(bar.width), 1),
     );
+    let q_w = (queue_hint.chars().count() + 2) as u16;
+    if bar.width >= q_w {
+        hits.push(
+            Rect::new(bar.x + bar.width - q_w, bar.y, q_w, 1),
+            HitTarget::ToggleRightPanel,
+        );
+    }
 
     if area.height >= 2 {
         render_hairline(frame, Rect::new(area.x, area.y + 1, area.width, 1), theme);
@@ -386,7 +423,13 @@ fn render_hairline(frame: &mut Frame, area: Rect, theme: &Theme) {
     );
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_sidebar(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_rail).fg(theme.fg)),
         area,
@@ -434,10 +477,12 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
                     }),
             ),
         ]);
+        let nav_rect = Rect::new(inner_x, y, inner_w, 1);
         frame.render_widget(
             Paragraph::new(line).style(Style::default().bg(bg)),
-            Rect::new(inner_x, y, inner_w, 1),
+            nav_rect,
         );
+        hits.push(nav_rect, HitTarget::NavTab(tab));
         y += 1;
     }
 
@@ -481,13 +526,15 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
                 break;
             }
             let name = truncate_chars(&pl.name, inner_w.saturating_sub(3) as usize);
+            let pl_rect = Rect::new(inner_x, y, inner_w, 1);
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     format!("  • {name}"),
                     Style::default().fg(theme.fg_muted),
                 )),
-                Rect::new(inner_x, y, inner_w, 1),
+                pl_rect,
             );
+            hits.push(pl_rect, HitTarget::Playlist(pl.id));
             y += 1;
         }
     }
@@ -550,24 +597,38 @@ fn render_approval_banner(frame: &mut Frame, area: Rect, state: &UiState, theme:
     }
 }
 
-fn render_center_stage(frame: &mut Frame, area: Rect, wide: bool, state: &UiState, theme: &Theme) {
+fn render_center_stage(
+    frame: &mut Frame,
+    area: Rect,
+    wide: bool,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_panel).fg(theme.fg)),
         area,
     );
     match state.tab {
-        ActiveTab::NowPlaying => render_home(frame, area, wide, state, theme),
-        ActiveTab::Queue => render_queue_list(frame, area, state, theme, true),
+        ActiveTab::NowPlaying => render_home(frame, area, wide, state, theme, hits),
+        ActiveTab::Queue => render_queue_list(frame, area, state, theme, true, hits),
         ActiveTab::Lyrics => render_lyrics(frame, area, state, theme, true),
-        ActiveTab::ForYou => render_for_you(frame, area, state, theme),
-        ActiveTab::Browse => render_browse(frame, area, state, theme),
-        ActiveTab::Library => render_library(frame, area, state, theme),
+        ActiveTab::ForYou => render_for_you(frame, area, state, theme, hits),
+        ActiveTab::Browse => render_browse(frame, area, state, theme, hits),
+        ActiveTab::Library => render_library(frame, area, state, theme, hits),
         ActiveTab::Activity => render_activity(frame, area, state, theme),
     }
 }
 
-fn render_mood_chips(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_mood_chips(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let mut spans = Vec::new();
+    let mut x = area.x;
     for (idx, label) in MOOD_CHIPS.iter().enumerate() {
         let active = idx == state.active_mood_chip;
         let style = if active {
@@ -578,13 +639,26 @@ fn render_mood_chips(frame: &mut Frame, area: Rect, state: &UiState, theme: &The
         } else {
             Style::default().bg(theme.bg_panel).fg(theme.fg_muted)
         };
-        spans.push(Span::styled(format!(" {label} "), style));
+        let chip_txt = format!(" {label} ");
+        let cw = chip_txt.chars().count() as u16;
+        if x + cw <= area.x + area.width {
+            hits.push(Rect::new(x, area.y, cw, 1), HitTarget::MoodChip(idx));
+        }
+        x = x.saturating_add(cw + 1);
+        spans.push(Span::styled(chip_txt, style));
         spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_home(frame: &mut Frame, area: Rect, _wide: bool, state: &UiState, theme: &Theme) {
+fn render_home(
+    frame: &mut Frame,
+    area: Rect,
+    _wide: bool,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
@@ -598,7 +672,13 @@ fn render_home(frame: &mut Frame, area: Rect, _wide: bool, state: &UiState, them
 
     let mut y = inner.y;
     // Row 0: Mood chips (YouTube Music style)
-    render_mood_chips(frame, Rect::new(inner.x, y, inner.width, 1), state, theme);
+    render_mood_chips(
+        frame,
+        Rect::new(inner.x, y, inner.width, 1),
+        state,
+        theme,
+        hits,
+    );
     y += 2;
 
     // Now playing quick strip when sidebar is closed or screen narrow
@@ -691,17 +771,27 @@ fn render_home(frame: &mut Frame, area: Rect, _wide: bool, state: &UiState, them
             })
             .collect();
         let mut ls = ratatui::widgets::ListState::default();
-        ls.select(Some(
-            state
-                .for_you_cursor
-                .min(state.for_you_items.len().saturating_sub(1)),
-        ));
+        let sel_idx = state
+            .for_you_cursor
+            .min(state.for_you_items.len().saturating_sub(1));
+        ls.select(Some(sel_idx));
         frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+        let off = ls.offset();
+        for row_i in 0..list_area.height as usize {
+            let item_i = off + row_i;
+            if item_i < state.for_you_items.len() {
+                hits.push(
+                    Rect::new(list_area.x, list_area.y + row_i as u16, list_area.width, 1),
+                    HitTarget::ForYouRow(item_i),
+                );
+            }
+        }
     } else if !state.queue.is_empty() {
+        let count = state.queue.len().min(12);
         let items: Vec<ListItem> = state
             .queue
             .iter()
-            .take(12)
+            .take(count)
             .map(|q| {
                 let is_cur = state
                     .current
@@ -733,6 +823,12 @@ fn render_home(frame: &mut Frame, area: Rect, _wide: bool, state: &UiState, them
             })
             .collect();
         frame.render_widget(List::new(items), list_area);
+        for row_i in 0..(count.min(list_area.height as usize)) {
+            hits.push(
+                Rect::new(list_area.x, list_area.y + row_i as u16, list_area.width, 1),
+                HitTarget::QueueRow(row_i),
+            );
+        }
     } else {
         frame.render_widget(
             Paragraph::new(vec![
@@ -767,7 +863,13 @@ fn render_art_placeholder(frame: &mut Frame, art: Rect, state: &UiState, theme: 
     }
 }
 
-fn render_right_panel(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_right_panel(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_rail).fg(theme.fg)),
         area,
@@ -812,6 +914,22 @@ fn render_right_panel(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
         Paragraph::new(hdr),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
+    hits.push(
+        Rect::new(inner.x, inner.y, 9.min(inner.width), 1),
+        HitTarget::RightTab(RightTab::UpNext),
+    );
+    if inner.width > 12 {
+        hits.push(
+            Rect::new(inner.x + 12, inner.y, 7.min(inner.width - 12), 1),
+            HitTarget::RightTab(RightTab::Lyrics),
+        );
+    }
+    if inner.width >= 8 {
+        hits.push(
+            Rect::new(inner.x + inner.width - 7, inner.y, 7, 1),
+            HitTarget::ToggleRightPanel,
+        );
+    }
     render_hairline(
         frame,
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
@@ -825,16 +943,22 @@ fn render_right_panel(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
         inner.height.saturating_sub(2),
     );
     match state.right_tab {
-        RightTab::UpNext => render_queue_items(frame, body, state, theme, false),
+        RightTab::UpNext => render_queue_items(frame, body, state, theme, false, hits),
         RightTab::Lyrics => render_lyrics(frame, body, state, theme, false),
     }
 }
 
-fn render_queue_drawer(frame: &mut Frame, body: Rect, state: &UiState, theme: &Theme) {
+fn render_queue_drawer(
+    frame: &mut Frame,
+    body: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let dw = body.width.saturating_sub(14).clamp(32, 48).min(body.width);
     let drawer = Rect::new(body.x + body.width - dw, body.y, dw, body.height);
     frame.render_widget(Clear, drawer);
-    render_right_panel(frame, drawer, state, theme);
+    render_right_panel(frame, drawer, state, theme, hits);
 }
 
 fn render_queue_list(
@@ -843,6 +967,7 @@ fn render_queue_list(
     state: &UiState,
     theme: &Theme,
     full_page: bool,
+    hits: &mut HitMap,
 ) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
@@ -879,7 +1004,7 @@ fn render_queue_list(
         inner.width,
         inner.height.saturating_sub(2),
     );
-    render_queue_items(frame, body, state, theme, full_page);
+    render_queue_items(frame, body, state, theme, full_page, hits);
 }
 
 fn render_queue_items(
@@ -888,6 +1013,7 @@ fn render_queue_items(
     state: &UiState,
     theme: &Theme,
     full_page: bool,
+    hits: &mut HitMap,
 ) {
     if list_area.height == 0 || list_area.width < 8 {
         return;
@@ -1011,6 +1137,23 @@ fn render_queue_items(
     };
     ls.select(Some(sel.min(state.queue.len().saturating_sub(1))));
     frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    let off = ls.offset();
+    let row_h: u16 = if two_line { 2 } else { 1 };
+    let vis = (list_area.height / row_h) as usize;
+    for r in 0..vis {
+        let idx = off + r;
+        if idx < state.queue.len() {
+            hits.push(
+                Rect::new(
+                    list_area.x,
+                    list_area.y + (r as u16) * row_h,
+                    list_area.width,
+                    row_h,
+                ),
+                HitTarget::QueueRow(idx),
+            );
+        }
+    }
 }
 
 fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, full_page: bool) {
@@ -1094,7 +1237,13 @@ fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
     }
 }
 
-fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_for_you(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
@@ -1110,6 +1259,7 @@ fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
         Rect::new(inner.x, inner.y, inner.width, 1),
         state,
         theme,
+        hits,
     );
 
     let ctx = state
@@ -1214,9 +1364,25 @@ fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
             .min(state.for_you_items.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    let off = ls.offset();
+    let vis = (list_area.height / 2) as usize;
+    for r in 0..vis {
+        let idx = off + r;
+        if idx < state.for_you_items.len() {
+            hits.push(
+                Rect::new(
+                    list_area.x,
+                    list_area.y + (r as u16) * 2,
+                    list_area.width,
+                    2,
+                ),
+                HitTarget::ForYouRow(idx),
+            );
+        }
+    }
 }
 
-fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, hits: &mut HitMap) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
@@ -1300,9 +1466,25 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
             .min(state.browse_results.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    let off = ls.offset();
+    for r in 0..list_area.height as usize {
+        let idx = off + r;
+        if idx < state.browse_results.len() {
+            hits.push(
+                Rect::new(list_area.x, list_area.y + r as u16, list_area.width, 1),
+                HitTarget::BrowseRow(idx),
+            );
+        }
+    }
 }
 
-fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_library(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
@@ -1380,6 +1562,16 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
             .min(state.library_items.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    let off = ls.offset();
+    for r in 0..list_area.height as usize {
+        let idx = off + r;
+        if idx < state.library_items.len() {
+            hits.push(
+                Rect::new(list_area.x, list_area.y + r as u16, list_area.width, 1),
+                HitTarget::LibraryRow(idx),
+            );
+        }
+    }
 }
 
 fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
@@ -1440,7 +1632,13 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
     frame.render_widget(List::new(items), list_area);
 }
 
-fn render_player_deck(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_player_deck(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_base).fg(theme.fg)),
         area,
@@ -1468,11 +1666,13 @@ fn render_player_deck(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
         Rect::new(area.x, area.y, 7.min(area.width), 1),
     );
     if bar_w >= 4 {
+        let gauge_rect = Rect::new(area.x + 7, area.y, bar_w, 1);
         let gauge = Gauge::default()
             .gauge_style(Style::default().fg(theme.accent).bg(theme.bg_raise))
             .ratio(ratio)
             .label("");
-        frame.render_widget(gauge, Rect::new(area.x + 7, area.y, bar_w, 1));
+        frame.render_widget(gauge, gauge_rect);
+        hits.push(gauge_rect, HitTarget::SeekBar);
     }
     if area.width >= 14 {
         frame.render_widget(
@@ -1539,14 +1739,28 @@ fn render_player_deck(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
             Paragraph::new(left_line),
             Rect::new(area.x, area.y + 1, max_left, 1),
         );
+        // Transport buttons on row 1: "  ⏮  ▶  ⏭"
+        let ty = area.y + 1;
+        hits.push(Rect::new(area.x + 1, ty, 4, 1), HitTarget::Prev);
+        hits.push(Rect::new(area.x + 5, ty, 4, 1), HitTarget::Toggle);
+        hits.push(Rect::new(area.x + 9, ty, 4, 1), HitTarget::Next);
         if area.width > rw {
+            let rx = area.x + area.width - rw;
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     right_controls,
                     Style::default().fg(theme.fg_muted),
                 )),
-                Rect::new(area.x + area.width - rw, area.y + 1, rw, 1),
+                Rect::new(rx, ty, rw, 1),
             );
+            // Right action controls: "♥  ✕  ⇆  ↻  80% "
+            hits.push(Rect::new(rx, ty, 3, 1), HitTarget::Like);
+            hits.push(Rect::new(rx + 3, ty, 3, 1), HitTarget::Dislike);
+            hits.push(Rect::new(rx + 6, ty, 3, 1), HitTarget::Shuffle);
+            hits.push(Rect::new(rx + 9, ty, 3, 1), HitTarget::Repeat);
+            if rw > 12 {
+                hits.push(Rect::new(rx + 12, ty, rw - 12, 1), HitTarget::Volume);
+            }
         }
     }
 
@@ -1605,7 +1819,13 @@ fn render_proposal_modal(frame: &mut Frame, area: Rect, state: &UiState, theme: 
     );
 }
 
-fn render_palette(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+fn render_palette(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
     let rect = centered_rect(68, 16, area);
     frame.render_widget(Clear, rect);
     let block = Block::default()
@@ -1668,6 +1888,16 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
         state.palette_cursor.min(matches.len().saturating_sub(1)),
     ));
     frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    let off = ls.offset();
+    for r in 0..list_area.height as usize {
+        let idx = off + r;
+        if idx < matches.len() {
+            hits.push(
+                Rect::new(list_area.x, list_area.y + r as u16, list_area.width, 1),
+                HitTarget::PaletteRow(idx),
+            );
+        }
+    }
 }
 
 fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {

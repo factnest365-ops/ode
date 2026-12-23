@@ -4,6 +4,7 @@
 //! playing uninterrupted at 0 MB UI overhead.
 
 pub mod client;
+pub mod hit;
 pub mod kitty_art;
 pub mod state;
 pub mod theme;
@@ -27,7 +28,7 @@ use std::io;
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 pub use theme::{ColorMode, Theme, ThemeKind};
-pub use views::{artwork_layout, render};
+pub use views::{artwork_layout, render, render_with_hits};
 
 /// Background RPC completion sent back to the UI loop so the terminal never
 /// freezes waiting on `oded` and daemon errors are NEVER silently swallowed.
@@ -184,6 +185,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let mut cached_art_path: Option<(String, std::path::PathBuf)> = None;
     let mut last_art_state: Option<(String, u16, u16, u16, u16)> = None;
     let mut art_visible = false;
+    let mut hits = hit::HitMap::new();
     let mut pending_art: Option<(
         String,
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
@@ -422,7 +424,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 .draw(|f| {
                     let a = f.area();
                     drew_size = (a.width, a.height);
-                    render(f, &state, &theme);
+                    render_with_hits(f, &state, &theme, &mut hits);
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
 
@@ -504,7 +506,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         }
                     }
                     CEvent::Mouse(mouse) => {
-                        handle_mouse(&mut state, paths, &action_tx, mouse, area, wide);
+                        handle_mouse(&mut state, paths, &action_tx, mouse, area, wide, &hits);
                     }
                     _ => {}
                 }
@@ -533,99 +535,217 @@ fn handle_mouse(
     mouse: MouseEvent,
     area: ratatui::layout::Rect,
     wide: bool,
+    hits: &hit::HitMap,
 ) {
+    use hit::HitTarget;
     match mouse.kind {
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-            // Click progress bar to seek directly.
-            if let Some(bar) = views::progress_bar_rect(area, state) {
-                if mouse.row == bar.y && mouse.column >= bar.x && mouse.column < bar.x + bar.width {
+            let Some((rect, target)) = hits.hit(mouse.column, mouse.row) else {
+                return;
+            };
+            match target {
+                HitTarget::OverlayClose => {
+                    state.palette_open = false;
+                    state.help_open = false;
+                    state.inspect_proposal = false;
+                }
+                HitTarget::PaletteRow(idx) => {
+                    state.palette_cursor = idx;
+                    let matches = state.filtered_palette();
+                    if let Some(act) = matches.get(idx) {
+                        run_palette_action(state, paths, action_tx, act.id);
+                    }
+                    state.palette_open = false;
+                }
+                HitTarget::ToggleSidebar => {
+                    state.sidebar_open = !state.sidebar_open;
+                }
+                HitTarget::FocusSearch => {
+                    state.browse_editing = true;
+                }
+                HitTarget::ToggleRightPanel => {
+                    if wide {
+                        state.queue_rail_open = !state.queue_rail_open;
+                        if !state.queue_rail_open {
+                            state.queue_focus = false;
+                        }
+                    } else {
+                        state.queue_drawer_open = !state.queue_drawer_open;
+                        state.queue_focus = state.queue_drawer_open;
+                    }
+                }
+                HitTarget::NavTab(tab) => {
+                    state.tab = tab;
+                    state.queue_focus = tab == ActiveTab::Queue;
+                    match tab {
+                        ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                        ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                            state.for_you_loading = true;
+                            spawn_for_you_refresh(paths, action_tx);
+                        }
+                        ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                        ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
+                        _ => {}
+                    }
+                }
+                HitTarget::Playlist(pl_id) => {
+                    state.status_message = Some(format!("Selected playlist #{pl_id}"));
+                    spawn_human_action(paths, action_tx, "playlist.show", json!({ "id": pl_id }));
+                }
+                HitTarget::RightTab(rt) => {
+                    state.right_tab = rt;
+                    if rt == state::RightTab::Lyrics {
+                        spawn_lyrics_refresh(state, paths, action_tx);
+                    }
+                }
+                HitTarget::MoodChip(idx) => {
+                    state.active_mood_chip = idx;
+                    let mood = if idx == 0 {
+                        None
+                    } else {
+                        state::MOOD_CHIPS.get(idx).map(|s| s.to_lowercase())
+                    };
+                    state.for_you_loading = true;
+                    spawn_human_action(
+                        paths,
+                        action_tx,
+                        "for_you",
+                        json!({ "count": 25, "mood": mood }),
+                    );
+                }
+                HitTarget::SeekBar => {
                     if let Some(dur) = state.duration_secs {
                         if dur > 0.0 {
-                            let rel = (mouse.column - bar.x) as f64 / bar.width.max(1) as f64;
-                            let target = (rel.clamp(0.0, 1.0) * dur).round();
+                            let rel = (mouse.column.saturating_sub(rect.x)) as f64
+                                / rect.width.max(1) as f64;
+                            let target_pos = (rel.clamp(0.0, 1.0) * dur).round();
                             spawn_human_action(
                                 paths,
                                 action_tx,
                                 "seek",
-                                json!({ "pos_secs": target }),
+                                json!({ "pos_secs": target_pos }),
                             );
-                            state.position_secs = target;
-                            return;
+                            state.position_secs = target_pos;
                         }
                     }
                 }
-            }
-            // Click hamburger (`≡`) to toggle left sidebar.
-            if views::hamburger_hit(mouse.column, mouse.row) {
-                state.sidebar_open = !state.sidebar_open;
-                return;
-            }
-            // Click persistent top search bar to focus search immediately.
-            if views::search_bar_hit(area, mouse.column, mouse.row) {
-                state.browse_editing = true;
-                return;
-            }
-            // Click left sidebar primary nav (`Home`, `Explore`, `Library`).
-            if let Some(tab) = views::sidebar_nav_hit(area, state, mouse.column, mouse.row) {
-                state.tab = tab;
-                state.queue_focus = false;
-                match tab {
-                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
-                        state.for_you_loading = true;
-                        spawn_for_you_refresh(paths, action_tx);
-                    }
-                    ActiveTab::Library => spawn_library_refresh(paths, action_tx),
-                    _ => {}
+                HitTarget::Prev => spawn_human_action(paths, action_tx, "prev", json!({})),
+                HitTarget::Toggle => spawn_human_action(paths, action_tx, "toggle", json!({})),
+                HitTarget::Next => spawn_human_action(paths, action_tx, "next", json!({})),
+                HitTarget::Like => {
+                    spawn_human_action(paths, action_tx, "taste.like", json!({ "id": "current" }))
                 }
-                return;
-            }
-            // Click right panel tab (`Up Next` | `Lyrics`).
-            if let Some(rt) = views::right_tab_hit(area, state, mouse.column, mouse.row) {
-                state.right_tab = rt;
-                if rt == state::RightTab::Lyrics {
-                    spawn_lyrics_refresh(state, paths, action_tx);
+                HitTarget::Dislike => spawn_human_action(
+                    paths,
+                    action_tx,
+                    "taste.dislike",
+                    json!({ "id": "current", "skip": true }),
+                ),
+                HitTarget::Shuffle => spawn_human_action(
+                    paths,
+                    action_tx,
+                    "queue_shuffle",
+                    json!({ "mode": "toggle" }),
+                ),
+                HitTarget::Repeat => {
+                    let next = match state.repeat {
+                        crate::types::RepeatMode::Off => "all",
+                        crate::types::RepeatMode::All => "one",
+                        crate::types::RepeatMode::One => "off",
+                    };
+                    spawn_human_action(paths, action_tx, "queue_repeat", json!({ "mode": next }));
                 }
-                return;
-            }
-            // Click top-bar tab to switch views directly in wide mode.
-            if let Some(tab) = views::top_bar_tab_at(area, state, mouse.column, mouse.row) {
-                state.tab = tab;
-                state.queue_focus = tab == ActiveTab::Queue;
-                match tab {
-                    ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
-                        state.for_you_loading = true;
-                        spawn_for_you_refresh(paths, action_tx);
+                HitTarget::Volume => {
+                    // Clicking volume toggles gentle +5 step (scroll wheel adjusts ±5 anywhere over deck).
+                    if let Some((m, p)) = build_action_params("vol:up") {
+                        spawn_human_action(paths, action_tx, m, p);
                     }
-                    ActiveTab::Library => spawn_library_refresh(paths, action_tx),
-                    ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
-                    _ => {}
                 }
-                return;
-            }
-            // Click top-right Queue affordance to toggle rail/drawer.
-            if mouse.row == 0 && mouse.column >= area.width.saturating_sub(10) {
-                if wide {
-                    state.queue_rail_open = !state.queue_rail_open;
-                    if !state.queue_rail_open {
-                        state.queue_focus = false;
+                HitTarget::QueueRow(idx) => {
+                    state.queue_focus = true;
+                    if state.queue_cursor == idx {
+                        if let Some(item) = state.queue.get(idx) {
+                            let id = item.item_id;
+                            let title = item.track.title.clone();
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "queue.jump",
+                                json!({ "item_id": id }),
+                            );
+                            state.status_message = Some(format!("Loading: {title}"));
+                        }
+                    } else {
+                        state.queue_cursor = idx;
                     }
-                } else {
-                    state.queue_drawer_open = !state.queue_drawer_open;
-                    state.queue_focus = state.queue_drawer_open;
+                }
+                HitTarget::ForYouRow(idx) => {
+                    state.queue_focus = false;
+                    if state.for_you_cursor == idx {
+                        if let Some(item) = state.for_you_items.get(idx).cloned() {
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "play",
+                                json!({ "input": item.input }),
+                            );
+                            state.status_message = Some(format!("Loading: {}", item.title));
+                        }
+                    } else {
+                        state.for_you_cursor = idx;
+                    }
+                }
+                HitTarget::BrowseRow(idx) => {
+                    state.queue_focus = false;
+                    if state.browse_cursor == idx {
+                        if let Some(res) = state.browse_results.get(idx).cloned() {
+                            if res.kind == "track" || res.kind == "song" {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "play",
+                                    json!({ "input": res.id }),
+                                );
+                                state.status_message = Some(format!("Loading: {}", res.title));
+                            }
+                        }
+                    } else {
+                        state.browse_cursor = idx;
+                    }
+                }
+                HitTarget::LibraryRow(idx) => {
+                    state.queue_focus = false;
+                    if state.library_cursor == idx {
+                        if let Some(item) = state.library_items.get(idx).cloned() {
+                            if item.section == "like" || item.section == "history" {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "play",
+                                    json!({ "input": item.id }),
+                                );
+                                state.status_message = Some(format!("Loading: {}", item.title));
+                            }
+                        }
+                    } else {
+                        state.library_cursor = idx;
+                    }
                 }
             }
         }
         MouseEventKind::ScrollDown => {
-            if state.tab == ActiveTab::NowPlaying && !state.queue_focus {
+            let over_deck = mouse.row >= area.height.saturating_sub(3);
+            let over_right =
+                wide && state.queue_rail_open && mouse.column >= area.width.saturating_sub(38);
+            if over_deck {
                 if let Some((m, p)) = build_action_params("vol:down") {
                     spawn_human_action(paths, action_tx, m, p);
                 }
-            } else if state.queue_focus || state.tab == ActiveTab::Queue {
+            } else if over_right || state.queue_focus || state.tab == ActiveTab::Queue {
                 if state.queue_cursor + 1 < state.queue.len() {
                     state.queue_cursor += 1;
                 }
-            } else if state.tab == ActiveTab::ForYou
+            } else if (state.tab == ActiveTab::ForYou || state.tab == ActiveTab::NowPlaying)
                 && state.for_you_cursor + 1 < state.for_you_items.len()
             {
                 state.for_you_cursor += 1;
@@ -640,13 +760,16 @@ fn handle_mouse(
             }
         }
         MouseEventKind::ScrollUp => {
-            if state.tab == ActiveTab::NowPlaying && !state.queue_focus {
+            let over_deck = mouse.row >= area.height.saturating_sub(3);
+            let over_right =
+                wide && state.queue_rail_open && mouse.column >= area.width.saturating_sub(38);
+            if over_deck {
                 if let Some((m, p)) = build_action_params("vol:up") {
                     spawn_human_action(paths, action_tx, m, p);
                 }
-            } else if state.queue_focus || state.tab == ActiveTab::Queue {
+            } else if over_right || state.queue_focus || state.tab == ActiveTab::Queue {
                 state.queue_cursor = state.queue_cursor.saturating_sub(1);
-            } else if state.tab == ActiveTab::ForYou {
+            } else if state.tab == ActiveTab::ForYou || state.tab == ActiveTab::NowPlaying {
                 state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Browse {
                 state.browse_cursor = state.browse_cursor.saturating_sub(1);

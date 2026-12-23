@@ -315,3 +315,63 @@ fn top_bar_tab_hit_test_and_extreme_sizes_never_panic() {
         }
     }
 }
+
+#[test]
+fn hit_map_covers_all_controls_and_lists() {
+    use ode::ui::hit::{HitMap, HitTarget};
+    use ode::ui::render_with_hits;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    s.sidebar_open = true;
+    s.queue_rail_open = true;
+    s.sidebar_playlists.push(ode::ui::state::PlaylistSummary {
+        id: 7,
+        name: "Late Night".into(),
+        item_count: 12,
+    });
+    s.for_you_items.push(ode::ui::state::ForYouItem {
+        track_id: "yt:fy1".into(),
+        source: "yt".into(),
+        input: "fy1".into(),
+        title: "Instant Crush".into(),
+        artist: "Daft Punk".into(),
+        duration_secs: Some(337),
+        reason: "favorite".into(),
+    });
+
+    let mut hits = HitMap::new();
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+
+    for expected in [
+        HitTarget::ToggleSidebar,
+        HitTarget::FocusSearch,
+        HitTarget::ToggleRightPanel,
+        HitTarget::NavTab(ActiveTab::NowPlaying),
+        HitTarget::NavTab(ActiveTab::ForYou),
+        HitTarget::NavTab(ActiveTab::Library),
+        HitTarget::Playlist(7),
+        HitTarget::RightTab(ode::ui::state::RightTab::UpNext),
+        HitTarget::RightTab(ode::ui::state::RightTab::Lyrics),
+        HitTarget::MoodChip(0),
+        HitTarget::ForYouRow(0),
+        HitTarget::QueueRow(0),
+        HitTarget::SeekBar,
+        HitTarget::Prev,
+        HitTarget::Toggle,
+        HitTarget::Next,
+        HitTarget::Like,
+        HitTarget::Dislike,
+        HitTarget::Shuffle,
+        HitTarget::Repeat,
+        HitTarget::Volume,
+    ] {
+        assert!(
+            hits.find(expected).is_some(),
+            "missing hit target: {expected:?}"
+        );
+    }
+}
