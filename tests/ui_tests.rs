@@ -269,3 +269,17 @@ fn now_playing_removes_box_soup_and_keeps_clean_chrome() {
     assert!(txt.contains("ON AIR"));
     assert!(txt.contains("Lyrics"));
 }
+
+#[test]
+fn progress_bar_rect_tracks_now_playing_and_hides_on_overlay() {
+    use ode::ui::views::progress_bar_rect;
+    use ratatui::layout::Rect;
+
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    let bar = progress_bar_rect(Rect::new(0, 0, 120, 40), &s).expect("bar rect");
+    assert_eq!(bar.height, 1);
+    assert!(bar.width >= 20);
+    s.palette_open = true;
+    assert!(progress_bar_rect(Rect::new(0, 0, 120, 40), &s).is_none());
+}

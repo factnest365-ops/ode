@@ -99,9 +99,26 @@ pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
     ensure_art_png_sized(cache_root, url, 128)
 }
 
+/// Upgrade small YouTube Music thumbnail URLs (`=w120-h120...`) to crisp
+/// `=w544-h544` covers so hero artwork looks sharp inside Ghostty/Kitty.
+pub fn upgrade_art_url(url: &str) -> String {
+    if !url.contains("googleusercontent.com/") {
+        return url.to_string();
+    }
+    if let Some((base, suffix)) = url.split_once("=w") {
+        if let Some(rest_idx) = suffix.find("-l") {
+            return format!("{base}=w544-h544{}", &suffix[rest_idx..]);
+        }
+        return format!("{base}=w544-h544-l90-rj");
+    }
+    url.to_string()
+}
+
 /// Ensure a sized PNG (e.g. `256px` for hero art on wide Ghostty/Kitty screens)
 /// exists in the disk cache for `url`.
 pub fn ensure_art_png_sized(cache_root: &Path, url: &str, size_px: u16) -> Result<PathBuf, String> {
+    let upgraded = upgrade_art_url(url);
+    let url = upgraded.as_str();
     let size = size_px.clamp(64, 512);
     let cache = ArtworkCache::new(cache_root, DEFAULT_ART_CACHE_BYTES);
     let png_path = cache
@@ -264,5 +281,16 @@ mod tests {
         assert!(seq.contains("a=T,f=100,t=d,i=77,c=10,r=5,q=2,m=1;"));
         assert!(seq.contains("\x1b_Gm=0;"));
         assert!(seq.ends_with("\x1b8"));
+    }
+
+    #[test]
+    fn upgrades_small_yt_music_thumbnails_to_544px() {
+        let small = "https://yt3.googleusercontent.com/abc=w120-h120-l90-rj";
+        assert_eq!(
+            upgrade_art_url(small),
+            "https://yt3.googleusercontent.com/abc=w544-h544-l90-rj"
+        );
+        let other = "https://example.com/cover.jpg";
+        assert_eq!(upgrade_art_url(other), other);
     }
 }

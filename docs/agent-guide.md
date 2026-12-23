@@ -39,6 +39,14 @@ ode context --json
 # Spotify public playlist import (metadata only -> YT Music ATV)
 ode import spotify "https://open.spotify.com/playlist/<id>" --save-as "Mix" --json
 
+# Local recommendation engine ("Ode For You", pure Rust + SQLite, zero LLM)
+ode for-you --count 25 --explore 0.2 --enqueue --json
+ode taste status --json
+ode taste like current --json              # local signal only (no YT account write)
+ode taste dislike current --skip --json    # local signal + skip (3 skips trigger mood pivot)
+ode taste reset --propose --json           # exit 4 + proposal token
+ode taste reset --confirm <token> --json   # clears local taste tables once
+
 # Account-safe YouTube Music cookie mirror & gated writes
 ode yt status --json
 ode yt sync --scope all                   # rate-limited (<=1 req/s + jitter) -> SQLite

@@ -1499,6 +1499,20 @@ impl Reducer {
                     Ok(track) => {
                         let _ = self.db.upsert_track(&track);
                         self.maybe_enrich_track(&track);
+                        let _ = crate::taste::record_event(
+                            self.db.conn(),
+                            &crate::taste::TasteEvent {
+                                track_id: track.id.clone(),
+                                artist: track.artist.clone(),
+                                album: track.album.clone(),
+                                signal: crate::taste::SignalKind::ManualAdd,
+                                completion_ratio: None,
+                                dwell_secs: None,
+                                mood_tag: self.active_mood.clone(),
+                                session_id: None,
+                                ts: crate::types::now_unix(),
+                            },
+                        );
                         let item = self.app.add_item(track, "agent", next);
                         self.audit("queue_add", input);
                         self.persist();
@@ -2087,7 +2101,18 @@ impl Reducer {
                     mood,
                     seed_artist: None,
                 };
-                let ranked = crate::taste::rank_candidates(&candidates, &ctx, &opts);
+                let mut ranked = crate::taste::rank_candidates(&candidates, &ctx, &opts);
+                // Prefer fresh tracks not already sitting in the active queue.
+                let in_queue: std::collections::HashSet<&str> =
+                    self.app.queue.iter().map(|q| q.track.id.as_str()).collect();
+                let deduped: Vec<crate::taste::RankedTrack> = ranked
+                    .iter()
+                    .filter(|r| !in_queue.contains(r.track.id.as_str()))
+                    .cloned()
+                    .collect();
+                if !deduped.is_empty() {
+                    ranked = deduped;
+                }
                 let entropy = crate::taste::artist_entropy(&ranked);
                 if enqueue && !ranked.is_empty() {
                     for r in &ranked {
@@ -2111,6 +2136,84 @@ impl Reducer {
                 let now = crate::types::now_unix();
                 match crate::taste::taste_status(self.db.conn(), now) {
                     Ok(status) => ok(serde_json::to_value(status).unwrap_or(json!({}))),
+                    Err(e) => err("db_error", &e.to_string(), false),
+                }
+            }
+            "taste.like" | "taste.dislike" => {
+                let is_like = method == "taste.like";
+                let signal = if is_like {
+                    crate::taste::SignalKind::Like
+                } else {
+                    crate::taste::SignalKind::Dislike
+                };
+                let target_id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "current");
+                let track = match target_id {
+                    None => self.app.current_item().cloned_track(),
+                    Some(id) => self
+                        .app
+                        .queue
+                        .iter()
+                        .find(|q| q.track.id == id || q.track.source_id == id)
+                        .map(|q| q.track.clone())
+                        .or_else(|| self.db.get_track(id).ok().flatten())
+                        .or_else(|| self.db.get_track(&format!("yt:{id}")).ok().flatten()),
+                };
+                let Some(track) = track else {
+                    return (
+                        Some(err("not_found", "no track found to rate", false)),
+                        false,
+                    );
+                };
+                let ev = crate::taste::TasteEvent {
+                    track_id: track.id.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                    signal,
+                    completion_ratio: Some(if is_like { 1.0 } else { 0.0 }),
+                    dwell_secs: Some(self.current_position()),
+                    mood_tag: self.active_mood.clone(),
+                    session_id: None,
+                    ts: crate::types::now_unix(),
+                };
+                match crate::taste::record_event(self.db.conn(), &ev) {
+                    Ok(outcome) => {
+                        let skip_now = !is_like
+                            && params
+                                .get("skip")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                            && self
+                                .app
+                                .current_item()
+                                .map(|c| c.track.id == track.id)
+                                .unwrap_or(false);
+                        self.audit(
+                            if is_like {
+                                "taste_like"
+                            } else {
+                                "taste_dislike"
+                            },
+                            &track.id,
+                        );
+                        if skip_now {
+                            let max = self.app.queue.len().max(1);
+                            if let Some(next_idx) = self.app.advance_after_eof() {
+                                self.begin_load_at(next_idx, 0.0, 0, max, None, true);
+                            }
+                        }
+                        ok(json!({
+                            "track_id": track.id,
+                            "title": track.title,
+                            "signal": signal.as_str(),
+                            "pivot_needed": outcome.pivot_needed,
+                            "consecutive_skips": outcome.consecutive_skips,
+                            "skipped": skip_now,
+                        }))
+                    }
                     Err(e) => err("db_error", &e.to_string(), false),
                 }
             }

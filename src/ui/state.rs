@@ -201,6 +201,16 @@ pub fn default_palette_actions() -> Vec<PaletteAction> {
             hint: "",
         },
         PaletteAction {
+            id: "taste:like",
+            label: "Taste: Like Current Track (local)",
+            hint: "l",
+        },
+        PaletteAction {
+            id: "taste:dislike",
+            label: "Taste: Dislike & Skip Current (local)",
+            hint: "x",
+        },
+        PaletteAction {
             id: "view:now_playing",
             label: "View: Now Playing",
             hint: "1",

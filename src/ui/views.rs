@@ -79,6 +79,41 @@ fn hero_art_rect(main: Rect, wide: bool) -> Option<Rect> {
     Some(Rect::new(main.x + 2, main.y + 2, cols, rows))
 }
 
+/// Exact progress bar rect on `NowPlaying` so mouse click-to-seek matches rendering.
+pub fn progress_bar_rect(area: Rect, state: &UiState) -> Option<Rect> {
+    if state.tab != ActiveTab::NowPlaying || state.has_overlay() {
+        return None;
+    }
+    let wide = is_wide_layout(area);
+    let (_, _, body, _) = root_regions(area, state);
+    let (main, _) = body_split(body, state);
+    let art_opt = if state.show_artwork {
+        hero_art_rect(main, wide)
+    } else {
+        None
+    };
+    let (tx, tw, ty, th) = if let Some(art) = art_opt {
+        let rx = art.x + art.width + 3;
+        let rw = (main.x + main.width).saturating_sub(rx + 2);
+        (rx, rw, art.y, 10u16.min(main.height.saturating_sub(2)))
+    } else {
+        let pad_x = if main.width >= 90 { 4 } else { 2 };
+        let rw = main.width.saturating_sub(pad_x * 2);
+        (
+            main.x + pad_x,
+            rw,
+            main.y + 1,
+            8u16.min(main.height.saturating_sub(2)),
+        )
+    };
+    // Offset: context(0) + blank(1) + title(2) + artist(3) + blank(4) + gauge(5)
+    if th >= 6 && tw >= 4 {
+        Some(Rect::new(tx, ty + 5, tw, 1))
+    } else {
+        None
+    }
+}
+
 /// Public layout hook so `run_tui` places the Kitty graphics hero in the exact
 /// reserved slot and hides it whenever overlays cover the main stage.
 pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
@@ -1321,6 +1356,7 @@ L / F / A   Lyrics focus / For You / Toggle artwork
 q           Toggle Queue rail (wide) or drawer (narrow)
 Tab         Switch focus (main / queue) or cycle view
 j / k       Move cursor      Enter  Play selected
+l / x       Like / Dislike & skip (local taste)
 a           Queue next (Browse / For You)
 d / J / K   Remove / Move down / Move up in queue
 c / S / r   Clear played / Shuffle / Repeat
@@ -1329,6 +1365,7 @@ c / S / r   Clear played / Shuffle / Repeat
 y / n / v   Approve / Reject / Inspect proposal
 u           Undo last action
 t           Cycle theme
+Mouse       Click progress to seek · scroll lists
 Q / Ctrl+C  Detach UI (audio keeps playing)";
     let block = Block::default()
         .title(Span::styled(

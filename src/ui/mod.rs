@@ -11,7 +11,10 @@ pub mod views;
 
 use crate::config::Paths;
 use client::{SocketClient, UiEvent};
-use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent,
+    KeyModifiers, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -182,7 +185,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
     enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|e| format!("enter alt screen: {e}"))?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
+        .map_err(|e| format!("enter alt screen: {e}"))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(|e| format!("init terminal: {e}"))?;
 
@@ -345,6 +349,22 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                             Some(format!("Queued {n} For You tracks"));
                                     }
                                 }
+                                "taste.like" => {
+                                    let t = d.get("title").and_then(Value::as_str).unwrap_or("");
+                                    state.status_message = Some(format!("Liked (local): {t}"));
+                                }
+                                "taste.dislike" => {
+                                    let t = d.get("title").and_then(Value::as_str).unwrap_or("");
+                                    let pivot = d
+                                        .get("pivot_needed")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    state.status_message = Some(if pivot {
+                                        format!("Skipped & pivoting vibe: {t}")
+                                    } else {
+                                        format!("Disliked (local): {t}")
+                                    });
+                                }
                                 "audit" => {
                                     if let Some(arr) = d.get("items").and_then(Value::as_array) {
                                         state.audit_log = arr
@@ -452,16 +472,18 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 500
             };
             if event::poll(Duration::from_millis(poll_ms)).map_err(|e| e.to_string())? {
-                if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                    let wide = views::is_wide_layout(ratatui::layout::Rect::new(
-                        0,
-                        0,
-                        drew_size.0,
-                        drew_size.1,
-                    ));
-                    if handle_key(&mut state, paths, &action_tx, key, wide) {
-                        break;
+                let area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
+                let wide = views::is_wide_layout(area);
+                match event::read().map_err(|e| e.to_string())? {
+                    CEvent::Key(key) => {
+                        if handle_key(&mut state, paths, &action_tx, key, wide) {
+                            break;
+                        }
                     }
+                    CEvent::Mouse(mouse) => {
+                        handle_mouse(&mut state, paths, &action_tx, mouse, area, wide);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -472,9 +494,97 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
         kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
     }
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
     result
+}
+
+fn handle_mouse(
+    state: &mut UiState,
+    paths: &Paths,
+    action_tx: &Sender<ActionOutcome>,
+    mouse: MouseEvent,
+    area: ratatui::layout::Rect,
+    wide: bool,
+) {
+    match mouse.kind {
+        MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+            // Click progress bar to seek directly.
+            if let Some(bar) = views::progress_bar_rect(area, state) {
+                if mouse.row == bar.y && mouse.column >= bar.x && mouse.column < bar.x + bar.width {
+                    if let Some(dur) = state.duration_secs {
+                        if dur > 0.0 {
+                            let rel = (mouse.column - bar.x) as f64 / bar.width.max(1) as f64;
+                            let target = (rel.clamp(0.0, 1.0) * dur).round();
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "seek",
+                                json!({ "pos_secs": target }),
+                            );
+                            state.position_secs = target;
+                            return;
+                        }
+                    }
+                }
+            }
+            // Click top-right Queue affordance to toggle rail/drawer.
+            if mouse.row == 0 && mouse.column >= area.width.saturating_sub(10) {
+                if wide {
+                    state.queue_rail_open = !state.queue_rail_open;
+                    if !state.queue_rail_open {
+                        state.queue_focus = false;
+                    }
+                } else {
+                    state.queue_drawer_open = !state.queue_drawer_open;
+                    state.queue_focus = state.queue_drawer_open;
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if state.tab == ActiveTab::NowPlaying && !state.queue_focus {
+                if let Some((m, p)) = build_action_params("vol:down") {
+                    spawn_human_action(paths, action_tx, m, p);
+                }
+            } else if state.queue_focus || state.tab == ActiveTab::Queue {
+                if state.queue_cursor + 1 < state.queue.len() {
+                    state.queue_cursor += 1;
+                }
+            } else if state.tab == ActiveTab::ForYou
+                && state.for_you_cursor + 1 < state.for_you_items.len()
+            {
+                state.for_you_cursor += 1;
+            } else if state.tab == ActiveTab::Browse
+                && state.browse_cursor + 1 < state.browse_results.len()
+            {
+                state.browse_cursor += 1;
+            } else if state.tab == ActiveTab::Library
+                && state.library_cursor + 1 < state.library_items.len()
+            {
+                state.library_cursor += 1;
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if state.tab == ActiveTab::NowPlaying && !state.queue_focus {
+                if let Some((m, p)) = build_action_params("vol:up") {
+                    spawn_human_action(paths, action_tx, m, p);
+                }
+            } else if state.queue_focus || state.tab == ActiveTab::Queue {
+                state.queue_cursor = state.queue_cursor.saturating_sub(1);
+            } else if state.tab == ActiveTab::ForYou {
+                state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
+            } else if state.tab == ActiveTab::Browse {
+                state.browse_cursor = state.browse_cursor.saturating_sub(1);
+            } else if state.tab == ActiveTab::Library {
+                state.library_cursor = state.library_cursor.saturating_sub(1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn handle_key(
@@ -907,6 +1017,17 @@ fn handle_key(
             state.theme_kind = state.theme_kind.next();
             state.status_message = Some(format!("Theme: {}", state.theme_kind.as_str()));
         }
+        KeyCode::Char('l') => {
+            spawn_human_action(paths, action_tx, "taste.like", json!({ "id": "current" }));
+        }
+        KeyCode::Char('x') => {
+            spawn_human_action(
+                paths,
+                action_tx,
+                "taste.dislike",
+                json!({ "id": "current", "skip": true }),
+            );
+        }
         _ => {}
     }
     false
@@ -961,6 +1082,17 @@ fn run_palette_action(
         }
         "art:toggle" => {
             state.show_artwork = !state.show_artwork;
+        }
+        "taste:like" => {
+            spawn_human_action(paths, action_tx, "taste.like", json!({ "id": "current" }));
+        }
+        "taste:dislike" => {
+            spawn_human_action(
+                paths,
+                action_tx,
+                "taste.dislike",
+                json!({ "id": "current", "skip": true }),
+            );
         }
         "theme:native" => {
             state.theme_kind = ThemeKind::Native;
