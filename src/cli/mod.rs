@@ -368,7 +368,7 @@ fn human_help() -> String {
      ode playlist ls|show|create|add|rm-item|rename|delete\n\
      ode import spotify <url|uri> [--save-as <name>] [--auto-accept]\n\
      ode yt status|sync|likes|history|playlists|like|unlike|playlist|apply|reject\n\
-     ode proposals ls | audit [--limit 50] | undo [--last|<id>] | local scan <path>\n\
+     ode proposals ls | audit [--limit 50] | logs [--tail 50] | undo [--last|<id>] | local scan <path>\n\
      ode daemon [start|stop|status|pid] | status | events | help --agent\n"
         .to_string()
 }
@@ -433,6 +433,7 @@ fn agent_help() -> Value {
             {"name": "yt apply|reject", "args": "--confirm <token> | <token>", "returns": "applied/rejected"},
             {"name": "proposals ls", "flags": ["--status <pending|applied|rejected|expired>"], "returns": {"items": "proposals"}},
             {"name": "audit", "flags": ["--limit <n>"], "returns": {"items": "audit entries"}},
+            {"name": "logs", "flags": ["--tail <n>"], "returns": {"path": "string", "count": "int", "lines": ["string"]}},
             {"name": "undo", "args": "[--last|<id>]", "returns": {"undone_audit_id": "int"}},
             {"name": "local scan", "args": "<path>", "flags": ["--limit <n>"], "returns": {"count": "int", "items": "tracks"}}
         ]
@@ -779,6 +780,27 @@ pub fn run(args: &[String]) -> i32 {
                 "proposals.ls",
                 json!({"status": status, "limit": limit}),
             )
+        }
+        "logs" => {
+            let tail = flag_value(&cmd_args, "--tail")
+                .and_then(|s| s.parse::<usize>().ok())
+                .or_else(|| global.limit.map(|n| n as usize))
+                .unwrap_or(50);
+            let lines = crate::config::read_log_tail(&paths, tail);
+            let log_path = paths.log_path().to_string_lossy().into_owned();
+            if global.json {
+                println!(
+                    "{}",
+                    ok_envelope(json!({ "path": log_path, "count": lines.len(), "lines": lines }))
+                );
+            } else if lines.is_empty() {
+                println!("(no log entries at {log_path})");
+            } else {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            EXIT_OK
         }
         "audit" => {
             let limit = global.limit.unwrap_or(50);

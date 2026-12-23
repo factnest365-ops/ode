@@ -710,6 +710,11 @@ impl Reducer {
     }
 
     fn handle_eof(&mut self) {
+        let last_yt_seed = self
+            .app
+            .current_item()
+            .filter(|c| !c.track.is_local())
+            .map(|c| c.track.source_id.clone());
         if let Some(cur) = self.app.current_item() {
             crate::config::append_log(
                 &self.paths,
@@ -729,6 +734,52 @@ impl Reducer {
                 self.begin_load_at(idx, 0.0, 0, max, None, true);
             }
             None => {
+                let autoplay = std::env::var("ODE_AUTOPLAY")
+                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                    .unwrap_or(true);
+                if autoplay {
+                    if let Some(seed_id) = last_yt_seed {
+                        crate::config::append_log(
+                            &self.paths,
+                            &format!("autoplay_radio seed={seed_id} queue_end=true"),
+                        );
+                        // Stop ended backend immediately so tick() won't re-fire handle_eof
+                        // while the background radio request fetches similar tracks.
+                        self.backend.stop();
+                        self.app.state = PlayState::Paused;
+                        self.app.position_secs = 0.0;
+                        // Non-blocking: fetch similar YT Music tracks and resume cleanly.
+                        let tx = self.req_tx.clone();
+                        std::thread::Builder::new()
+                            .name("ode-autoplay".to_string())
+                            .spawn(move || {
+                                let (rtx, rrx) = channel();
+                                let _ = tx.send(Msg::Request {
+                                    method: "radio".to_string(),
+                                    params: json!({ "seed": seed_id, "count": 12 }),
+                                    reply: rtx,
+                                });
+                                if let Ok(v) = rrx.recv_timeout(Duration::from_secs(20)) {
+                                    if v.get("ok").and_then(Value::as_bool) == Some(true)
+                                        && v.pointer("/data/added")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0)
+                                            > 0
+                                    {
+                                        let (ntx, _) = channel();
+                                        let _ = tx.send(Msg::Request {
+                                            method: "next".to_string(),
+                                            params: json!({}),
+                                            reply: ntx,
+                                        });
+                                    }
+                                }
+                            })
+                            .ok();
+                        return;
+                    }
+                }
+                crate::config::append_log(&self.paths, "queue_end: stopping playback");
                 self.backend.stop();
                 self.app.state = PlayState::Stopped;
                 self.app.position_secs = 0.0;
