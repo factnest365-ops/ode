@@ -1999,18 +1999,43 @@ impl Reducer {
                     .unwrap_or(false);
 
                 let mut candidates = self.load_local_candidates(300);
+                let now = crate::types::now_unix();
+                let ctx = match crate::taste::RankContext::from_db(self.db.conn(), now) {
+                    Ok(c) => c,
+                    Err(e) => return (Some(err("db_error", &e.to_string(), false)), false),
+                };
+                let time_bucket = ctx
+                    .time_bucket
+                    .unwrap_or_else(|| crate::taste::TimeBucket::from_unix_ts(now));
+                let pivot_needed = crate::taste::taste_status(self.db.conn(), now)
+                    .map(|s| s.pivot_needed)
+                    .unwrap_or(false);
+                // On a 3-consecutive-skip mood pivot, automatically widen exploration like Reels/YT.
+                let effective_explore = if pivot_needed {
+                    explore.max(0.45)
+                } else {
+                    explore
+                };
+
+                let seed = self
+                    .app
+                    .current_item()
+                    .cloned_track()
+                    .filter(|t| t.source == "yt")
+                    .map(|t| t.source_id)
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|c| c.track.source == "yt")
+                            .map(|c| c.track.source_id.clone())
+                    });
+
+                let mut seen: std::collections::HashSet<String> =
+                    candidates.iter().map(|c| c.track.id.clone()).collect();
                 if let Some(ref vibe) = mood {
                     if candidates.len() < count {
-                        let seed = self
-                            .app
-                            .current_item()
-                            .cloned_track()
-                            .filter(|t| t.source == "yt")
-                            .map(|t| t.source_id);
                         if let Ok((_seed_used, tracks)) = self.yt.mood(vibe, seed.as_deref(), count)
                         {
-                            let mut seen: std::collections::HashSet<String> =
-                                candidates.iter().map(|c| c.track.id.clone()).collect();
                             for t in tracks {
                                 if seen.insert(t.id.clone()) {
                                     let _ = self.db.upsert_track(&t);
@@ -2024,21 +2049,41 @@ impl Reducer {
                         }
                     }
                 }
+                // Live YT Music radio/related expansion when local pool is short or mood pivoted.
+                if (candidates.len() < count || pivot_needed) && seed.is_some() {
+                    let seed_id = seed.as_deref().unwrap();
+                    let extra_target = count.saturating_mul(2).min(40);
+                    if let Ok(tracks) = self.yt.radio(seed_id, extra_target) {
+                        for t in tracks {
+                            if seen.insert(t.id.clone()) {
+                                let _ = self.db.upsert_track(&t);
+                                candidates.push(crate::taste::Candidate {
+                                    track: t,
+                                    mood_tag: mood.clone(),
+                                    seed_origin: Some("yt_radio".to_string()),
+                                });
+                            }
+                        }
+                    }
+                    if candidates.len() < count {
+                        if let Ok(tracks) = self.yt.related(seed_id, extra_target) {
+                            for t in tracks {
+                                if seen.insert(t.id.clone()) {
+                                    let _ = self.db.upsert_track(&t);
+                                    candidates.push(crate::taste::Candidate {
+                                        track: t,
+                                        mood_tag: mood.clone(),
+                                        seed_origin: Some("yt_related".to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
 
-                let now = crate::types::now_unix();
-                let ctx = match crate::taste::RankContext::from_db(self.db.conn(), now) {
-                    Ok(c) => c,
-                    Err(e) => return (Some(err("db_error", &e.to_string(), false)), false),
-                };
-                let time_bucket = ctx
-                    .time_bucket
-                    .unwrap_or_else(|| crate::taste::TimeBucket::from_unix_ts(now));
-                let pivot_needed = crate::taste::taste_status(self.db.conn(), now)
-                    .map(|s| s.pivot_needed)
-                    .unwrap_or(false);
                 let opts = crate::taste::ForYouOptions {
                     count,
-                    explore,
+                    explore: effective_explore,
                     mood,
                     seed_artist: None,
                 };
@@ -2058,7 +2103,7 @@ impl Reducer {
                     "entropy": entropy,
                     "time_bucket": time_bucket.as_str(),
                     "pivot_needed": pivot_needed,
-                    "explore": explore,
+                    "explore": effective_explore,
                     "enqueued": enqueue,
                 }))
             }

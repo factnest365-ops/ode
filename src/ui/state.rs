@@ -177,6 +177,11 @@ pub fn default_palette_actions() -> Vec<PaletteAction> {
             hint: "S",
         },
         PaletteAction {
+            id: "for_you:enqueue",
+            label: "For You: Enqueue 25 Tracks",
+            hint: "",
+        },
+        PaletteAction {
             id: "repeat:cycle",
             label: "Queue: Cycle Repeat Mode",
             hint: "r",

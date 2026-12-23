@@ -49,6 +49,7 @@ pub fn build_action_params(action: &str) -> Option<(&'static str, Value)> {
         "normalize:on" => Some(("normalize", json!({ "value": "on" }))),
         "normalize:off" => Some(("normalize", json!({ "value": "off" }))),
         "shuffle:toggle" => Some(("queue_shuffle", json!({ "mode": "toggle" }))),
+        "for_you:enqueue" => Some(("for_you", json!({ "count": 25, "enqueue": true }))),
         "clear:played" => Some(("queue_clear", json!({ "played": true }))),
         "sleep:30" => Some(("sleep", json!({ "minutes": 30 }))),
         "sleep:60" => Some(("sleep", json!({ "minutes": 60 }))),

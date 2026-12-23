@@ -169,6 +169,10 @@ fn ui_action_params_match_daemon_contract() {
     let (m, p) = build_action_params("normalize:off").unwrap();
     assert_eq!(m, "normalize");
     assert_eq!(p["value"], "off");
+    let (m, p) = build_action_params("for_you:enqueue").unwrap();
+    assert_eq!(m, "for_you");
+    assert_eq!(p["count"], 25);
+    assert_eq!(p["enqueue"], true);
 }
 
 #[test]
