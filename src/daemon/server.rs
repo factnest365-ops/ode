@@ -256,6 +256,7 @@ struct Reducer {
     prefetch_rx: Option<std::sync::mpsc::Receiver<Option<PrefetchDone>>>,
     pending_load: Option<PendingLoad>,
     load_gen: u64,
+    autoplay_gen: Arc<AtomicU64>,
     last_progress: Instant,
     proposal_counter: u64,
     yt: crate::ytmusic::InnerTubeClient,
@@ -447,6 +448,7 @@ impl Reducer {
     /// Cancel any in-flight background resolve (e.g., user hit pause/stop/skip).
     fn cancel_pending_load(&mut self, reason: &str) {
         self.load_gen = self.load_gen.wrapping_add(1);
+        self.autoplay_gen.fetch_add(1, Ordering::Relaxed);
         if let Some(mut pl) = self.pending_load.take() {
             if let Some(tx) = pl.reply.take() {
                 let _ = tx.send(err("cancelled", reason, false));
@@ -463,6 +465,7 @@ impl Reducer {
             .map_err(Fail::from_backend)?;
         self.backend.play().map_err(Fail::from_backend)?;
         self.app.state = PlayState::Playing;
+        self.autoplay_gen.fetch_add(1, Ordering::Relaxed);
         self.app.position_secs = pos;
         self.pending_next = None;
         self.prefetched_for = None;
@@ -749,8 +752,13 @@ impl Reducer {
                         self.backend.stop();
                         self.app.state = PlayState::Paused;
                         self.app.position_secs = 0.0;
+                        self.persist();
+                        self.emit_state();
+                        let gen_snapshot = self.autoplay_gen.load(Ordering::Relaxed);
+                        let gen_ref = self.autoplay_gen.clone();
                         // Non-blocking: fetch similar YT Music tracks and resume cleanly.
                         let tx = self.req_tx.clone();
+                        let paths_log = self.paths.clone();
                         std::thread::Builder::new()
                             .name("ode-autoplay".to_string())
                             .spawn(move || {
@@ -761,6 +769,14 @@ impl Reducer {
                                     reply: rtx,
                                 });
                                 if let Ok(v) = rrx.recv_timeout(Duration::from_secs(20)) {
+                                    // Abort if user started another track or paused/stopped during fetch.
+                                    if gen_ref.load(Ordering::Relaxed) != gen_snapshot {
+                                        crate::config::append_log(
+                                            &paths_log,
+                                            "autoplay_aborted: user changed playback state",
+                                        );
+                                        return;
+                                    }
                                     if v.get("ok").and_then(Value::as_bool) == Some(true)
                                         && v.pointer("/data/added")
                                             .and_then(Value::as_u64)
@@ -773,7 +789,20 @@ impl Reducer {
                                             params: json!({}),
                                             reply: ntx,
                                         });
+                                    } else {
+                                        crate::config::append_log(
+                                            &paths_log,
+                                            &format!(
+                                                "autoplay_empty seed={seed_id} resp_ok={:?}",
+                                                v.get("ok")
+                                            ),
+                                        );
                                     }
+                                } else {
+                                    crate::config::append_log(
+                                        &paths_log,
+                                        &format!("autoplay_timeout seed={seed_id}"),
+                                    );
                                 }
                             })
                             .ok();
@@ -900,6 +929,9 @@ impl Reducer {
         }
         let candidate_idx = if self.app.repeat == RepeatMode::One {
             self.app.current_index()
+        } else if self.app.shuffle {
+            // Shuffle picks randomly on EOF; never prefetch sequential `ci + 1`.
+            None
         } else if let Some(ci) = self.app.current_index() {
             if ci + 1 < self.app.queue.len() {
                 Some(ci + 1)
@@ -1310,7 +1342,8 @@ impl Reducer {
                             self.emit_queue_updated();
                             let idx = self.app.queue.len() - 1;
                             let max = self.app.queue.len().max(1);
-                            self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
+                            // Explicit user play: never silently skip to a different track on failure.
+                            self.begin_load_at(idx, 0.0, 0, max, Some(reply), false);
                             self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
                             return (None, false);
                         }
@@ -3291,6 +3324,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             prefetch_rx: None,
             pending_load: None,
             load_gen: 0,
+            autoplay_gen: Arc::new(AtomicU64::new(0)),
             last_progress: Instant::now(),
             proposal_counter: 0,
             yt,

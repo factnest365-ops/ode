@@ -330,6 +330,8 @@ pub struct Shared {
     pub next: Option<Decoder>,
     mixing: bool,
     fade_done_frames: u64,
+    scratch1: Vec<f32>,
+    scratch2: Vec<f32>,
     pub ended: AtomicBool,
     pub promoted: AtomicU64,
     pub error_taken: bool,
@@ -344,6 +346,8 @@ impl Default for Shared {
             next: None,
             mixing: false,
             fade_done_frames: 0,
+            scratch1: Vec::new(),
+            scratch2: Vec::new(),
             ended: AtomicBool::new(false),
             promoted: AtomicU64::new(0),
             error_taken: false,
@@ -401,10 +405,24 @@ impl Shared {
             }
         }
         if self.mixing && self.next.is_some() {
-            let mut tmp1 = vec![0f32; out.len()];
-            let mut tmp2 = vec![0f32; out.len()];
-            let n1 = self.primary.as_mut().unwrap().pull_into(&mut tmp1);
-            let n2 = self.next.as_mut().unwrap().pull_into(&mut tmp2);
+            if self.scratch1.len() < out.len() {
+                self.scratch1.resize(out.len(), 0.0);
+            }
+            if self.scratch2.len() < out.len() {
+                self.scratch2.resize(out.len(), 0.0);
+            }
+            self.scratch1[..out.len()].fill(0.0);
+            self.scratch2[..out.len()].fill(0.0);
+            let n1 = self
+                .primary
+                .as_mut()
+                .unwrap()
+                .pull_into(&mut self.scratch1[..out.len()]);
+            let n2 = self
+                .next
+                .as_mut()
+                .unwrap()
+                .pull_into(&mut self.scratch2[..out.len()]);
             let window_left = xf.saturating_sub(self.fade_done_frames) as usize;
             let n = n1.max(n2).min(window_left.max(1));
             for i in 0..n {
@@ -413,8 +431,8 @@ impl Shared {
                 let gp = (progress * std::f32::consts::FRAC_PI_2).cos();
                 let gn = (progress * std::f32::consts::FRAC_PI_2).sin();
                 for ch in 0..CHANNELS {
-                    out[i * CHANNELS + ch] =
-                        tmp1[i * CHANNELS + ch] * gp + tmp2[i * CHANNELS + ch] * gn;
+                    out[i * CHANNELS + ch] = self.scratch1[i * CHANNELS + ch] * gp
+                        + self.scratch2[i * CHANNELS + ch] * gn;
                 }
             }
             self.fade_done_frames += n as u64;
