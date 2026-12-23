@@ -172,6 +172,10 @@ pub struct RankContext {
     pub affinities: HashMap<(String, String, String), AffinityEntry>,
     /// Total observed plays+skips across artists for UCB1.
     pub total_obs: u64,
+    /// Recently skipped artists during an active 30m mood pivot (`-1.5` transient penalty).
+    pub pivot_artists: Vec<String>,
+    /// Active mood being pivoted away from for 30m (`-1.5` transient penalty).
+    pub pivot_mood: Option<String>,
 }
 
 impl RankContext {
@@ -207,11 +211,50 @@ impl RankContext {
             }
             affinities.insert(key, entry);
         }
+        // Load active 30-minute mood-pivot transient penalties when consecutive_skips >= 3.
+        let mut pivot_artists: Vec<String> = Vec::new();
+        let mut pivot_mood: Option<String> = None;
+        let session_row: Option<(i64, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT id, consecutive_skips, active_mood FROM taste_sessions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((sid, consec, s_mood)) = session_row {
+            if consec >= CONSECUTIVE_SKIP_PIVOT_THRESHOLD {
+                let mut ev_stmt = conn.prepare(
+                    "SELECT artist_norm, ts FROM taste_events
+                     WHERE session_id = ?1 AND source IN ('early_skip','mid_skip','dislike')
+                     ORDER BY ts DESC, id DESC LIMIT 6",
+                )?;
+                let ev_rows = ev_stmt.query_map(params![sid], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                let mut within_window = false;
+                for er in ev_rows {
+                    let (a_opt, ts) = er?;
+                    if now_ts.saturating_sub(ts) <= 1800 {
+                        within_window = true;
+                        if let Some(a) = a_opt {
+                            if !pivot_artists.contains(&a) && pivot_artists.len() < 2 {
+                                pivot_artists.push(a);
+                            }
+                        }
+                    }
+                }
+                if within_window {
+                    pivot_mood = norm_key(s_mood.as_deref());
+                }
+            }
+        }
         Ok(RankContext {
             now_ts,
             time_bucket: Some(TimeBucket::from_local_unix_ts(now_ts)),
             affinities,
             total_obs,
+            pivot_artists,
+            pivot_mood,
         })
     }
 
@@ -607,11 +650,23 @@ pub fn rank_candidates(
             };
             let n_artist = (a_plays.max(0) + a_skips.max(0)) as f64;
             let ucb = explore * (2.0 * total_ln / (n_artist + 1.0)).sqrt();
-            let cooldown = if t_last > 0 {
+            let mut cooldown = if t_last > 0 {
                 cooldown_penalty(age_secs)
             } else {
                 0.0
             };
+            // Apply 30-minute transient mood-pivot penalty (-1.5) to skipped artists/mood.
+            let pivot_artist_hit = artist_norm
+                .as_ref()
+                .map(|a| ctx.pivot_artists.iter().any(|p| p == a))
+                .unwrap_or(false);
+            let pivot_mood_hit = matches!(
+                (&ctx.pivot_mood, norm_key(cand.mood_tag.as_deref())),
+                (Some(bad), Some(have)) if *bad == have
+            );
+            if pivot_artist_hit || pivot_mood_hit {
+                cooldown += 1.5;
+            }
             let raw = base + rediscovery + ucb - cooldown;
             let reason = if rediscovery > 0.0 {
                 "rediscovery"
@@ -855,6 +910,8 @@ mod tests {
             time_bucket: Some(TimeBucket::Evening),
             affinities: HashMap::new(),
             total_obs: 50,
+            pivot_artists: Vec::new(),
+            pivot_mood: None,
         };
         // Strongly bias Artist 0 so naive ranking would put all 4 back-to-back.
         ctx.affinities.insert(
@@ -901,6 +958,8 @@ mod tests {
             time_bucket: Some(TimeBucket::Afternoon),
             affinities: HashMap::new(),
             total_obs: 100,
+            pivot_artists: Vec::new(),
+            pivot_mood: None,
         };
         ctx.affinities.insert(
             (
@@ -947,6 +1006,8 @@ mod tests {
             time_bucket: Some(TimeBucket::LateNight),
             affinities: HashMap::new(),
             total_obs: 200,
+            pivot_artists: Vec::new(),
+            pivot_mood: None,
         };
         let t0 = Instant::now();
         let ranked = rank_candidates(&cands, &ctx, &ForYouOptions::default());
@@ -985,5 +1046,59 @@ mod tests {
         assert_eq!(after.affinities_count, 0);
         assert_eq!(after.sessions_count, 0);
         assert!(!after.pivot_needed);
+    }
+
+    #[test]
+    fn pivot_penalizes_recently_skipped_artists_for_30m() {
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.conn();
+        let now = 1_798_000_000i64;
+        let mut sid = None;
+        for i in 0..3 {
+            let out = record_event(
+                conn,
+                &TasteEvent {
+                    track_id: format!("yt:pb{i}"),
+                    artist: Some("PivotBad".into()),
+                    album: None,
+                    signal: SignalKind::EarlySkip,
+                    completion_ratio: Some(0.05),
+                    dwell_secs: Some(5.0),
+                    mood_tag: Some("hype".into()),
+                    session_id: sid,
+                    ts: now - 120 + i,
+                },
+            )
+            .unwrap();
+            sid = Some(out.session_id);
+        }
+        let ctx_active = RankContext::from_db(conn, now).unwrap();
+        assert!(ctx_active.pivot_artists.iter().any(|a| a == "pivotbad"));
+        assert_eq!(ctx_active.pivot_mood.as_deref(), Some("hype"));
+
+        // Verify the penalty applies inside rank_candidates (-1.5 folded into cooldown).
+        let c_bad = mk_cand("pb_x", "PivotBad", "Noise");
+        let c_good = mk_cand("good_x", "FreshGood", "Calm");
+        let ranked = rank_candidates(
+            &[c_bad, c_good],
+            &ctx_active,
+            &ForYouOptions {
+                count: 2,
+                explore: 0.2,
+                mood: None,
+                seed_artist: None,
+            },
+        );
+        let bad_entry = ranked.iter().find(|r| r.track.source_id == "pb_x").unwrap();
+        assert!(
+            bad_entry.cooldown >= 1.5,
+            "expected >= 1.5 pivot penalty, got {}",
+            bad_entry.cooldown
+        );
+
+        // After 31 minutes, transient pivot penalty expires cleanly.
+        let ctx_expired = RankContext::from_db(conn, now + 31 * 60).unwrap();
+        assert!(ctx_expired.pivot_artists.is_empty());
+        assert!(ctx_expired.pivot_mood.is_none());
     }
 }

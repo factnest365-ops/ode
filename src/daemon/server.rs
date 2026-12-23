@@ -37,6 +37,7 @@ enum Msg {
         reply: Sender<Value>,
     },
     EnrichedTrack(Track),
+    ForYouCandidates(Vec<Track>),
     #[allow(dead_code)]
     Shutdown,
 }
@@ -2118,7 +2119,7 @@ impl Reducer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                let mut candidates = self.load_local_candidates(300);
+                let candidates = self.load_local_candidates(300);
                 let now = crate::types::now_unix();
                 let ctx = match crate::taste::RankContext::from_db(self.db.conn(), now) {
                     Ok(c) => c,
@@ -2150,54 +2151,41 @@ impl Reducer {
                             .map(|c| c.track.source_id.clone())
                     });
 
-                let mut seen: std::collections::HashSet<String> =
-                    candidates.iter().map(|c| c.track.id.clone()).collect();
-                if let Some(ref vibe) = mood {
-                    if candidates.len() < count {
-                        if let Ok((_seed_used, tracks)) = self.yt.mood(vibe, seed.as_deref(), count)
-                        {
-                            for t in tracks {
-                                if seen.insert(t.id.clone()) {
-                                    let _ = self.db.upsert_track(&t);
-                                    candidates.push(crate::taste::Candidate {
-                                        track: t,
-                                        mood_tag: Some(vibe.clone()),
-                                        seed_origin: Some("yt_mood".to_string()),
-                                    });
+                // Never block the reducer thread on YT Music HTTP calls during `for_you`.
+                // When the local pool is short or mood pivoted, expand candidates on a
+                // background thread and upsert them into SQLite for immediate reuse.
+                if candidates.len() < count || pivot_needed {
+                    if let Some(seed_id) = seed {
+                        let extra_target = count.saturating_mul(2).min(40);
+                        let mood_bg = mood.clone();
+                        let tx = self.req_tx.clone();
+                        let rl = self.np_tx.rl.clone();
+                        std::thread::Builder::new()
+                            .name("ode-for-you-fetch".to_string())
+                            .spawn(move || {
+                                let client = crate::ytmusic::InnerTubeClient::new(None);
+                                let mut fetched = Vec::new();
+                                if let Some(vibe) = mood_bg.as_deref() {
+                                    if let Ok((_, tracks)) =
+                                        client.mood(vibe, Some(&seed_id), extra_target)
+                                    {
+                                        fetched.extend(tracks);
+                                    }
                                 }
-                            }
-                        }
-                    }
-                }
-                // Live YT Music radio/related expansion when local pool is short or mood pivoted.
-                if (candidates.len() < count || pivot_needed) && seed.is_some() {
-                    let seed_id = seed.as_deref().unwrap();
-                    let extra_target = count.saturating_mul(2).min(40);
-                    if let Ok(tracks) = self.yt.radio(seed_id, extra_target) {
-                        for t in tracks {
-                            if seen.insert(t.id.clone()) {
-                                let _ = self.db.upsert_track(&t);
-                                candidates.push(crate::taste::Candidate {
-                                    track: t,
-                                    mood_tag: mood.clone(),
-                                    seed_origin: Some("yt_radio".to_string()),
-                                });
-                            }
-                        }
-                    }
-                    if candidates.len() < count {
-                        if let Ok(tracks) = self.yt.related(seed_id, extra_target) {
-                            for t in tracks {
-                                if seen.insert(t.id.clone()) {
-                                    let _ = self.db.upsert_track(&t);
-                                    candidates.push(crate::taste::Candidate {
-                                        track: t,
-                                        mood_tag: mood.clone(),
-                                        seed_origin: Some("yt_related".to_string()),
-                                    });
+                                if let Ok(tracks) = client.radio(&seed_id, extra_target) {
+                                    fetched.extend(tracks);
                                 }
-                            }
-                        }
+                                if fetched.len() < extra_target {
+                                    if let Ok(tracks) = client.related(&seed_id, extra_target) {
+                                        fetched.extend(tracks);
+                                    }
+                                }
+                                if !fetched.is_empty() {
+                                    let _ = tx.send(Msg::ForYouCandidates(fetched));
+                                    rl.stop();
+                                }
+                            })
+                            .ok();
                     }
                 }
 
@@ -3351,6 +3339,11 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                         reducer_rl.stop();
                         let _ = UnixStream::connect(&reducer_sock);
                         break;
+                    }
+                }
+                Ok(Msg::ForYouCandidates(tracks)) => {
+                    for t in tracks {
+                        let _ = reducer.db.upsert_track(&t);
                     }
                 }
                 Ok(Msg::EnrichedTrack(track)) => {
