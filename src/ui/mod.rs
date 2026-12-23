@@ -143,6 +143,10 @@ fn spawn_activity_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
     spawn_human_action(paths, action_tx, "audit", json!({ "limit": 40 }));
 }
 
+fn spawn_playlists_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    spawn_human_action(paths, action_tx, "playlist.ls", json!({}));
+}
+
 fn spawn_for_you_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
     spawn_human_action(paths, action_tx, "for_you", json!({ "count": 25 }));
 }
@@ -171,6 +175,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let rx = client.subscribe_events();
     let (action_tx, action_rx) = channel::<ActionOutcome>();
     spawn_lyrics_refresh(&state, paths, &action_tx);
+    spawn_playlists_refresh(paths, &action_tx);
+    spawn_for_you_refresh(paths, &action_tx);
     let mode = ColorMode::detect();
     let use_kitty_art = kitty_art::supports_kitty_graphics();
     let cache_dir = paths.cache_dir.clone();
@@ -365,6 +371,23 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                         format!("Disliked (local): {t}")
                                     });
                                 }
+                                "playlist.ls" => {
+                                    if let Some(arr) = d.get("items").and_then(Value::as_array) {
+                                        state.sidebar_playlists = arr
+                                            .iter()
+                                            .filter_map(|p| {
+                                                Some(state::PlaylistSummary {
+                                                    id: p.get("id")?.as_i64()?,
+                                                    name: p.get("name")?.as_str()?.to_string(),
+                                                    item_count: p
+                                                        .get("item_count")
+                                                        .and_then(Value::as_i64)
+                                                        .unwrap_or(0),
+                                                })
+                                            })
+                                            .collect();
+                                    }
+                                }
                                 "audit" => {
                                     if let Some(arr) = d.get("items").and_then(Value::as_array) {
                                         state.audit_log = arr
@@ -531,6 +554,38 @@ fn handle_mouse(
                         }
                     }
                 }
+            }
+            // Click hamburger (`≡`) to toggle left sidebar.
+            if views::hamburger_hit(mouse.column, mouse.row) {
+                state.sidebar_open = !state.sidebar_open;
+                return;
+            }
+            // Click persistent top search bar to focus search immediately.
+            if views::search_bar_hit(area, mouse.column, mouse.row) {
+                state.browse_editing = true;
+                return;
+            }
+            // Click left sidebar primary nav (`Home`, `Explore`, `Library`).
+            if let Some(tab) = views::sidebar_nav_hit(area, state, mouse.column, mouse.row) {
+                state.tab = tab;
+                state.queue_focus = false;
+                match tab {
+                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                        state.for_you_loading = true;
+                        spawn_for_you_refresh(paths, action_tx);
+                    }
+                    ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                    _ => {}
+                }
+                return;
+            }
+            // Click right panel tab (`Up Next` | `Lyrics`).
+            if let Some(rt) = views::right_tab_hit(area, state, mouse.column, mouse.row) {
+                state.right_tab = rt;
+                if rt == state::RightTab::Lyrics {
+                    spawn_lyrics_refresh(state, paths, action_tx);
+                }
+                return;
             }
             // Click top-bar tab to switch views directly in wide mode.
             if let Some(tab) = views::top_bar_tab_at(area, state, mouse.column, mouse.row) {
@@ -706,6 +761,9 @@ fn handle_key(
                 state.queue_focus = state.queue_drawer_open;
             }
         }
+        KeyCode::Char('b') => {
+            state.sidebar_open = !state.sidebar_open;
+        }
         KeyCode::Char('A') => {
             state.show_artwork = !state.show_artwork;
         }
@@ -777,7 +835,21 @@ fn handle_key(
             state.tab = ActiveTab::Queue;
             state.queue_focus = true;
         }
-        KeyCode::Char('3') | KeyCode::Char('L') => {
+        KeyCode::Char('L') => {
+            if wide && state.queue_rail_open {
+                state.right_tab = if state.right_tab == state::RightTab::Lyrics {
+                    state::RightTab::UpNext
+                } else {
+                    spawn_lyrics_refresh(state, paths, action_tx);
+                    state::RightTab::Lyrics
+                };
+            } else {
+                state.tab = ActiveTab::Lyrics;
+                state.queue_focus = false;
+                spawn_lyrics_refresh(state, paths, action_tx);
+            }
+        }
+        KeyCode::Char('3') => {
             state.tab = ActiveTab::Lyrics;
             state.queue_focus = false;
             spawn_lyrics_refresh(state, paths, action_tx);
@@ -1092,6 +1164,9 @@ fn run_palette_action(
             state.tab = ActiveTab::Lyrics;
             state.queue_focus = false;
             spawn_lyrics_refresh(state, paths, action_tx);
+        }
+        "sidebar:toggle" => {
+            state.sidebar_open = !state.sidebar_open;
         }
         "queue:toggle" => {
             state.queue_rail_open = !state.queue_rail_open;

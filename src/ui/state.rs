@@ -43,11 +43,11 @@ impl ActiveTab {
 
     pub fn title(self) -> &'static str {
         match self {
-            ActiveTab::NowPlaying => "Now Playing",
+            ActiveTab::NowPlaying => "Home",
             ActiveTab::Queue => "Queue",
             ActiveTab::Lyrics => "Lyrics",
-            ActiveTab::ForYou => "For You",
-            ActiveTab::Browse => "Browse",
+            ActiveTab::ForYou => "Explore",
+            ActiveTab::Browse => "Search",
             ActiveTab::Library => "Library",
             ActiveTab::Activity => "Activity",
         }
@@ -99,6 +99,28 @@ pub struct LibraryEntry {
     pub title: String,
     pub subtitle: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightTab {
+    UpNext,
+    Lyrics,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaylistSummary {
+    pub id: i64,
+    pub name: String,
+    pub item_count: i64,
+}
+
+pub const MOOD_CHIPS: [&str; 6] = [
+    "For You",
+    "Energize",
+    "Focus",
+    "Relax",
+    "Workout",
+    "Late Night",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForYouItem {
@@ -226,6 +248,11 @@ pub fn default_palette_actions() -> Vec<PaletteAction> {
             hint: "L",
         },
         PaletteAction {
+            id: "sidebar:toggle",
+            label: "View: Toggle Left Sidebar",
+            hint: "b",
+        },
+        PaletteAction {
             id: "queue:toggle",
             label: "Queue: Toggle Rail / Drawer",
             hint: "q",
@@ -304,6 +331,10 @@ pub struct UiState {
     pub for_you_cursor: usize,
     pub for_you_loading: bool,
     pub for_you_context: Option<String>,
+    pub sidebar_open: bool,
+    pub sidebar_playlists: Vec<PlaylistSummary>,
+    pub right_tab: RightTab,
+    pub active_mood_chip: usize,
     pub queue_rail_open: bool,
     pub queue_drawer_open: bool,
     pub queue_focus: bool,
@@ -351,6 +382,10 @@ impl Default for UiState {
             for_you_cursor: 0,
             for_you_loading: false,
             for_you_context: None,
+            sidebar_open: true,
+            sidebar_playlists: Vec::new(),
+            right_tab: RightTab::UpNext,
+            active_mood_chip: 0,
             queue_rail_open: true,
             queue_drawer_open: false,
             queue_focus: false,

@@ -1,8 +1,14 @@
-//! Pure `ratatui` Studio views — Linear-minimal surfaces with a bold Ghostty/Kitty
-//! album-art hero, zero box-soup, and responsive from `80×24` up to `200×60+`.
+//! Pure `ratatui` YT Music / Spotify-style TUI app shell — zero box-soup,
+//! native Ghostty/Linear calm, responsive from `80×24` up to `200×60+`.
+//!
+//! Shell anatomy (wide `>= 110×28`):
+//!   Top bar (2):    ≡ Ode   [ / Search songs, artists, or Spotify URL ]   ● ON AIR   Queue ›
+//!   Body (min):     Left Sidebar (22, collapsible w/ ≡/b) │ Center Stage │ Right Panel (Up Next | Lyrics)
+//!                   (cover art hero docked in bottom of Left Sidebar)
+//!   Bottom deck (3): Full-width timeline scrubber + transport controls (⏮ ▶/❚❚ ⏭, track, ♥ ✕ ⇆ ↻ 80%)
 
 use crate::types::PlayState;
-use crate::ui::state::{format_duration, ActiveTab, UiState};
+use crate::ui::state::{format_duration, ActiveTab, RightTab, UiState, MOOD_CHIPS};
 use crate::ui::theme::{origin_label, play_state_lamp, Theme};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -14,13 +20,14 @@ const WIDE_MIN_W: u16 = 110;
 const WIDE_MIN_H: u16 = 28;
 const TOP_BAR_H: u16 = 2;
 const BANNER_H: u16 = 2;
-const FOOTER_H: u16 = 1;
+const DECK_H: u16 = 3;
+const SIDEBAR_W: u16 = 22;
 
 pub fn is_wide_layout(area: Rect) -> bool {
     area.width >= WIDE_MIN_W && area.height >= WIDE_MIN_H
 }
 
-fn queue_rail_width(area: Rect) -> u16 {
+fn right_panel_width(area: Rect) -> u16 {
     match area.width {
         0..=119 => 32,
         120..=159 => 36,
@@ -36,7 +43,7 @@ fn root_regions(area: Rect, state: &UiState) -> (Rect, Option<Rect>, Rect, Rect)
         constraints.push(Constraint::Length(BANNER_H));
     }
     constraints.push(Constraint::Min(1));
-    constraints.push(Constraint::Length(FOOTER_H));
+    constraints.push(Constraint::Length(DECK_H));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -49,102 +56,178 @@ fn root_regions(area: Rect, state: &UiState) -> (Rect, Option<Rect>, Rect, Rect)
     }
 }
 
-fn body_split(body: Rect, state: &UiState) -> (Rect, Option<Rect>) {
-    if (is_wide_layout(body) || (body.width >= WIDE_MIN_W && body.height >= 20))
-        && state.queue_rail_open
-        && state.tab != ActiveTab::Queue
-    {
-        let rw = queue_rail_width(body).min(body.width.saturating_sub(50));
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(40), Constraint::Length(rw)])
-            .split(body);
-        return (cols[0], Some(cols[1]));
-    }
-    (body, None)
+struct BodyCols {
+    sidebar: Option<Rect>,
+    center: Rect,
+    right: Option<Rect>,
 }
 
-fn hero_art_rect(main: Rect, wide: bool) -> Option<Rect> {
-    if !wide || main.width < 68 || main.height < 18 {
+fn body_cols(body: Rect, state: &UiState) -> BodyCols {
+    let can_split = body.width >= WIDE_MIN_W && body.height >= 16;
+    if !can_split {
+        return BodyCols {
+            sidebar: None,
+            center: body,
+            right: None,
+        };
+    }
+    let show_sidebar = state.sidebar_open;
+    let show_right = state.queue_rail_open && state.tab != ActiveTab::Queue;
+
+    match (show_sidebar, show_right) {
+        (true, true) => {
+            let rw = right_panel_width(body).min(body.width.saturating_sub(SIDEBAR_W + 36));
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(SIDEBAR_W),
+                    Constraint::Min(36),
+                    Constraint::Length(rw),
+                ])
+                .split(body);
+            BodyCols {
+                sidebar: Some(cols[0]),
+                center: cols[1],
+                right: Some(cols[2]),
+            }
+        }
+        (true, false) => {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(SIDEBAR_W), Constraint::Min(40)])
+                .split(body);
+            BodyCols {
+                sidebar: Some(cols[0]),
+                center: cols[1],
+                right: None,
+            }
+        }
+        (false, true) => {
+            let rw = right_panel_width(body).min(body.width.saturating_sub(40));
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(40), Constraint::Length(rw)])
+                .split(body);
+            BodyCols {
+                sidebar: None,
+                center: cols[0],
+                right: Some(cols[1]),
+            }
+        }
+        (false, false) => BodyCols {
+            sidebar: None,
+            center: body,
+            right: None,
+        },
+    }
+}
+
+fn sidebar_art_rect(sidebar: Rect) -> Option<Rect> {
+    if sidebar.width < 16 || sidebar.height < 22 {
         return None;
     }
-    let cols = (((main.width as f32) * 0.36).round() as u16).clamp(24, 46);
+    let cols = (sidebar.width.saturating_sub(3)).min(18);
     let cols = if cols % 2 == 1 { cols - 1 } else { cols };
-    let max_rows_by_h = main.height.saturating_sub(3);
-    let rows = (cols / 2).clamp(12, 23).min(max_rows_by_h);
-    let cols = (rows * 2).min(main.width.saturating_sub(36));
-    if cols < 20 || rows < 10 {
+    let rows = (cols / 2).clamp(7, 9);
+    let y = (sidebar.y + sidebar.height).saturating_sub(rows + 1);
+    if y <= sidebar.y + 10 {
         return None;
     }
-    Some(Rect::new(main.x + 2, main.y + 2, cols, rows))
+    Some(Rect::new(sidebar.x + 1, y, cols, rows))
 }
 
-/// Hit-test top-bar navigation tabs in wide mode (`row == 0`).
-pub fn top_bar_tab_at(area: Rect, state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
+/// Public layout hook so `run_tui` places the Kitty graphics cover art cleanly
+/// inside the **left sidebar** (when open & wide), hiding it under overlays.
+pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
+    if !state.show_artwork || state.has_overlay() || !is_wide_layout(area) {
+        return None;
+    }
+    let (_, _, body, _) = root_regions(area, state);
+    let cols = body_cols(body, state);
+    sidebar_art_rect(cols.sidebar?)
+}
+
+/// Exact timeline scrubber rect inside the bottom player deck for mouse click-to-seek.
+pub fn progress_bar_rect(area: Rect, state: &UiState) -> Option<Rect> {
+    if state.has_overlay() || area.width < 24 || area.height < 6 {
+        return None;
+    }
+    let (_, _, _, deck) = root_regions(area, state);
+    // Row 0 of bottom deck: " 1:05 " (7) + bar + " 3:14 " (7)
+    let left_pad = 7u16;
+    let right_pad = 7u16;
+    let w = deck.width.saturating_sub(left_pad + right_pad);
+    if w >= 6 {
+        Some(Rect::new(deck.x + left_pad, deck.y, w, 1))
+    } else {
+        None
+    }
+}
+
+/// Hit-test the hamburger button (`≡`) at top-left.
+pub fn hamburger_hit(col: u16, row: u16) -> bool {
+    row == 0 && col <= 4
+}
+
+/// Hit-test the persistent top search bar.
+pub fn search_bar_hit(area: Rect, col: u16, row: u16) -> bool {
+    if row != 0 || area.width < 50 {
+        return false;
+    }
+    let start = 11u16;
+    let end = area.width.saturating_sub(24);
+    col >= start && col < end
+}
+
+/// Hit-test top-bar navigation (kept for narrow/test compatibility).
+pub fn top_bar_tab_at(area: Rect, _state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
     if row != 0 || !is_wide_layout(area) {
         return None;
     }
-    // Matches `render_top_bar`: " " (1) + "Ode" (3) + "   " (3) = 7
-    let mut x: u16 = 7;
-    for tab in ActiveTab::ALL {
-        let dot_w: u16 = if state.tab == tab { 1 } else { 0 };
-        let label_w = tab.title().chars().count() as u16 + 1; // trailing space
-        let end = x + dot_w + label_w;
-        if col >= x && col < end {
-            return Some(tab);
-        }
-        x = end + 1; // separator space
+    if (4..=9).contains(&col) {
+        return Some(ActiveTab::NowPlaying);
     }
     None
 }
 
-/// Exact progress bar rect on `NowPlaying` so mouse click-to-seek matches rendering.
-pub fn progress_bar_rect(area: Rect, state: &UiState) -> Option<Rect> {
-    if state.tab != ActiveTab::NowPlaying || state.has_overlay() {
+/// Hit-test left sidebar primary nav items (`Home`, `Explore`, `Library`).
+pub fn sidebar_nav_hit(area: Rect, state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
+    if !is_wide_layout(area) || !state.sidebar_open {
         return None;
     }
-    let wide = is_wide_layout(area);
     let (_, _, body, _) = root_regions(area, state);
-    let (main, _) = body_split(body, state);
-    let art_opt = if state.show_artwork {
-        hero_art_rect(main, wide)
-    } else {
-        None
-    };
-    let (tx, tw, ty, th) = if let Some(art) = art_opt {
-        let rx = art.x + art.width + 3;
-        let rw = (main.x + main.width).saturating_sub(rx + 2);
-        (rx, rw, art.y, 10u16.min(main.height.saturating_sub(2)))
-    } else {
-        let pad_x = if main.width >= 90 { 4 } else { 2 };
-        let rw = main.width.saturating_sub(pad_x * 2);
-        (
-            main.x + pad_x,
-            rw,
-            main.y + 1,
-            8u16.min(main.height.saturating_sub(2)),
-        )
-    };
-    // Offset: context(0) + blank(1) + title(2) + artist(3) + blank(4) + gauge(5)
-    if th >= 6 && tw >= 4 {
-        Some(Rect::new(tx, ty + 5, tw, 1))
-    } else {
-        None
+    let cols = body_cols(body, state);
+    let sb = cols.sidebar?;
+    if col < sb.x || col >= sb.x + sb.width {
+        return None;
+    }
+    match row.checked_sub(sb.y + 1) {
+        Some(0) => Some(ActiveTab::NowPlaying),
+        Some(1) => Some(ActiveTab::ForYou),
+        Some(2) => Some(ActiveTab::Library),
+        _ => None,
     }
 }
 
-/// Public layout hook so `run_tui` places the Kitty graphics hero in the exact
-/// reserved slot and hides it whenever overlays cover the main stage.
-pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
-    if !state.show_artwork || state.has_overlay() || state.tab != ActiveTab::NowPlaying {
-        return None;
-    }
-    if !is_wide_layout(area) {
+/// Hit-test right panel header tabs (`Up Next` | `Lyrics`).
+pub fn right_tab_hit(area: Rect, state: &UiState, col: u16, row: u16) -> Option<RightTab> {
+    if !is_wide_layout(area) || !state.queue_rail_open {
         return None;
     }
     let (_, _, body, _) = root_regions(area, state);
-    let (main, _) = body_split(body, state);
-    hero_art_rect(main, true)
+    let cols = body_cols(body, state);
+    let rp = cols.right?;
+    if row != rp.y || col < rp.x + 2 || col >= rp.x + rp.width {
+        return None;
+    }
+    let rel = col - (rp.x + 2);
+    if rel <= 8 {
+        Some(RightTab::UpNext)
+    } else if (10..=18).contains(&rel) {
+        Some(RightTab::Lyrics)
+    } else {
+        None
+    }
 }
 
 pub fn render(frame: &mut Frame, state: &UiState, theme: &Theme) {
@@ -154,22 +237,26 @@ pub fn render(frame: &mut Frame, state: &UiState, theme: &Theme) {
         area,
     );
 
-    let (top_area, banner_area, body_area, footer_area) = root_regions(area, state);
+    let (top_area, banner_area, body_area, deck_area) = root_regions(area, state);
     render_top_bar(frame, top_area, area, state, theme);
     if let Some(ba) = banner_area {
         render_approval_banner(frame, ba, state, theme);
     }
 
     let wide = is_wide_layout(area);
-    let (main_area, rail_area) = body_split(body_area, state);
-    render_main_stage(frame, main_area, wide, state, theme);
-    if let Some(ra) = rail_area {
-        render_queue_rail(frame, ra, state, theme, false);
+    let cols = body_cols(body_area, state);
+
+    if let Some(sb) = cols.sidebar {
+        render_sidebar(frame, sb, state, theme);
+    }
+    render_center_stage(frame, cols.center, wide, state, theme);
+    if let Some(rp) = cols.right {
+        render_right_panel(frame, rp, state, theme);
     } else if !wide && state.queue_drawer_open {
         render_queue_drawer(frame, body_area, state, theme);
     }
 
-    render_footer(frame, footer_area, state, theme);
+    render_player_deck(frame, deck_area, state, theme);
 
     if state.inspect_proposal {
         render_proposal_modal(frame, area, state, theme);
@@ -186,45 +273,12 @@ fn render_top_bar(frame: &mut Frame, area: Rect, full: Rect, state: &UiState, th
     }
     let bar = Rect::new(area.x, area.y, area.width, 1);
     let wide = is_wide_layout(full);
-
     let lamp_color = match state.state {
         PlayState::Playing => theme.on_air,
         PlayState::Paused => theme.paused,
         PlayState::Stopped => theme.fg_dim,
     };
     let lamp = play_state_lamp(state.state.as_str());
-
-    let mut left_spans = vec![
-        Span::raw(" "),
-        Span::styled(
-            "Ode",
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("   "),
-    ];
-
-    if wide {
-        for tab in ActiveTab::ALL {
-            // In wide mode with the rail open, Queue sits in the right rail; still addressable.
-            let is_active = state.tab == tab;
-            let style = if is_active {
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.fg_dim)
-            };
-            let label = format!("{} ", tab.title());
-            if is_active {
-                left_spans.push(Span::styled("·", Style::default().fg(theme.accent)));
-            }
-            left_spans.push(Span::styled(label, style));
-            left_spans.push(Span::raw(" "));
-        }
-    } else {
-        left_spans.push(Span::styled(
-            state.tab.title(),
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-        ));
-    }
 
     let queue_hint = if wide {
         if state.queue_rail_open {
@@ -237,18 +291,69 @@ fn render_top_bar(frame: &mut Frame, area: Rect, full: Rect, state: &UiState, th
     } else {
         "Queue ‹"
     };
-    let right_txt = format!("{lamp}   {queue_hint} ");
-    let right_w = right_txt.chars().count() as u16;
+
+    let right_w = (lamp.chars().count() + queue_hint.chars().count() + 4) as u16;
     let right_x = bar.x + bar.width.saturating_sub(right_w);
 
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_base)),
         bar,
     );
+
+    // Left: hamburger + Ode logo
+    let ham_fg = if state.sidebar_open && wide {
+        theme.fg
+    } else {
+        theme.fg_muted
+    };
+    let brand_line = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("≡ ", Style::default().fg(ham_fg)),
+        Span::styled(
+            "Ode",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
+    ]);
     frame.render_widget(
-        Paragraph::new(Line::from(left_spans)),
-        Rect::new(bar.x, bar.y, bar.width.saturating_sub(right_w + 1), 1),
+        Paragraph::new(brand_line),
+        Rect::new(bar.x, bar.y, 10.min(bar.width), 1),
     );
+
+    // Center: persistent search bar (clickable or `/`)
+    let search_x = bar.x + 11;
+    let search_w = right_x.saturating_sub(search_x + 2);
+    if search_w >= 18 {
+        let search_rect = Rect::new(search_x, bar.y, search_w, 1);
+        let bg = if state.browse_editing {
+            theme.bg_raise
+        } else {
+            theme.bg_panel
+        };
+        let content = if state.browse_query.is_empty() && !state.browse_editing {
+            Line::from(vec![
+                Span::styled(" / ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    "Search songs, artists, albums, or Spotify URL",
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" / ", Style::default().fg(theme.accent)),
+                Span::styled(state.browse_query.clone(), Style::default().fg(theme.fg)),
+                Span::styled(
+                    if state.browse_editing { "▎" } else { "" },
+                    Style::default().fg(theme.accent),
+                ),
+            ])
+        };
+        frame.render_widget(
+            Paragraph::new(content).style(Style::default().bg(bg)),
+            search_rect,
+        );
+    }
+
+    // Right: status lamp + Queue rail toggle
     let right_line = Line::from(vec![
         Span::styled(
             lamp,
@@ -272,11 +377,125 @@ fn render_hairline(frame: &mut Frame, area: Rect, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let rule = "─".repeat(area.width as usize);
     frame.render_widget(
-        Paragraph::new(Span::styled(rule, Style::default().fg(theme.border))),
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(theme.border),
+        )),
         area,
     );
+}
+
+fn render_sidebar(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+    frame.render_widget(
+        Block::default().style(Style::default().bg(theme.bg_rail).fg(theme.fg)),
+        area,
+    );
+    // Single vertical divider on the right edge (zero box soup).
+    for row in area.y..area.y + area.height {
+        frame.render_widget(
+            Paragraph::new(Span::styled("│", Style::default().fg(theme.border))),
+            Rect::new(area.x + area.width - 1, row, 1, 1),
+        );
+    }
+    let inner_w = area.width.saturating_sub(2);
+    let inner_x = area.x + 1;
+    let mut y = area.y + 1;
+
+    // Primary nav: Home / Explore / Library
+    let nav_items = [
+        (ActiveTab::NowPlaying, "Home"),
+        (ActiveTab::ForYou, "Explore"),
+        (ActiveTab::Library, "Library"),
+    ];
+    for (tab, label) in nav_items {
+        if y >= area.y + area.height {
+            break;
+        }
+        let active = state.tab == tab;
+        let bg = if active {
+            theme.bg_raise
+        } else {
+            theme.bg_rail
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                if active { "▌ " } else { "  " },
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(if active { theme.fg } else { theme.fg_muted })
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(bg)),
+            Rect::new(inner_x, y, inner_w, 1),
+        );
+        y += 1;
+    }
+
+    y += 1;
+    if y < area.y + area.height {
+        render_hairline(
+            frame,
+            Rect::new(inner_x, y, inner_w.saturating_sub(1), 1),
+            theme,
+        );
+        y += 1;
+    }
+    if y < area.y + area.height {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " Playlists",
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect::new(inner_x, y, inner_w, 1),
+        );
+        y += 1;
+    }
+    if state.sidebar_playlists.is_empty() {
+        if y < area.y + area.height {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "  + New playlist",
+                    Style::default().fg(theme.fg_dim),
+                )),
+                Rect::new(inner_x, y, inner_w, 1),
+            );
+        }
+    } else {
+        let art_top = sidebar_art_rect(area)
+            .map(|r| r.y.saturating_sub(1))
+            .unwrap_or(area.y + area.height);
+        for pl in &state.sidebar_playlists {
+            if y >= art_top {
+                break;
+            }
+            let name = truncate_chars(&pl.name, inner_w.saturating_sub(3) as usize);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("  • {name}"),
+                    Style::default().fg(theme.fg_muted),
+                )),
+                Rect::new(inner_x, y, inner_w, 1),
+            );
+            y += 1;
+        }
+    }
+
+    // Cover art hero docked cleanly at the bottom of the left sidebar!
+    if let Some(art) = sidebar_art_rect(area) {
+        render_art_placeholder(frame, art, state, theme);
+    }
 }
 
 fn render_approval_banner(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
@@ -331,14 +550,14 @@ fn render_approval_banner(frame: &mut Frame, area: Rect, state: &UiState, theme:
     }
 }
 
-fn render_main_stage(frame: &mut Frame, area: Rect, wide: bool, state: &UiState, theme: &Theme) {
+fn render_center_stage(frame: &mut Frame, area: Rect, wide: bool, state: &UiState, theme: &Theme) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_panel).fg(theme.fg)),
         area,
     );
     match state.tab {
-        ActiveTab::NowPlaying => render_now_playing(frame, area, wide, state, theme),
-        ActiveTab::Queue => render_queue_rail(frame, area, state, theme, true),
+        ActiveTab::NowPlaying => render_home(frame, area, wide, state, theme),
+        ActiveTab::Queue => render_queue_list(frame, area, state, theme, true),
         ActiveTab::Lyrics => render_lyrics(frame, area, state, theme, true),
         ActiveTab::ForYou => render_for_you(frame, area, state, theme),
         ActiveTab::Browse => render_browse(frame, area, state, theme),
@@ -347,191 +566,188 @@ fn render_main_stage(frame: &mut Frame, area: Rect, wide: bool, state: &UiState,
     }
 }
 
-fn render_now_playing(frame: &mut Frame, area: Rect, wide: bool, state: &UiState, theme: &Theme) {
-    let art_opt = if state.show_artwork {
-        hero_art_rect(area, wide)
-    } else {
-        None
-    };
+fn render_mood_chips(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
+    let mut spans = Vec::new();
+    for (idx, label) in MOOD_CHIPS.iter().enumerate() {
+        let active = idx == state.active_mood_chip;
+        let style = if active {
+            Style::default()
+                .bg(theme.bg_raise)
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(theme.bg_panel).fg(theme.fg_muted)
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+        spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
 
-    let (title, artist_album, context_line, source_label) = match &state.current {
-        Some(item) => {
-            let t = &item.track;
-            let artist = t.artist.as_deref().unwrap_or("Unknown artist");
-            let album = t.album.as_deref().unwrap_or("");
-            let sub = if album.is_empty() {
-                artist.to_string()
-            } else {
-                format!("{artist}  ·  {album}")
-            };
-            let orig = origin_label(&item.origin).to_uppercase();
-            let ctx = match (&state.active_mood, &state.active_radio_seed) {
-                (Some(m), Some(s)) => format!("{orig}  ·  {m}  ·  seed {s}"),
-                (Some(m), None) => format!("{orig}  ·  {m}"),
-                (None, Some(s)) => format!("{orig}  ·  from {s}"),
-                (None, None) => orig,
-            };
-            (t.title.clone(), sub, ctx, t.source.as_str())
+fn render_home(frame: &mut Frame, area: Rect, _wide: bool, state: &UiState, theme: &Theme) {
+    let pad = if area.width >= 60 { 3 } else { 1 };
+    let inner = Rect::new(
+        area.x + pad,
+        area.y + 1,
+        area.width.saturating_sub(pad * 2),
+        area.height.saturating_sub(1),
+    );
+    if inner.height < 4 || inner.width < 16 {
+        return;
+    }
+
+    let mut y = inner.y;
+    // Row 0: Mood chips (YouTube Music style)
+    render_mood_chips(frame, Rect::new(inner.x, y, inner.width, 1), state, theme);
+    y += 2;
+
+    // Now playing quick strip when sidebar is closed or screen narrow
+    if !state.sidebar_open || area.width < WIDE_MIN_W {
+        if let Some(cur) = &state.current {
+            if y < inner.y + inner.height {
+                let artist = cur.track.artist.as_deref().unwrap_or("");
+                let line = Line::from(vec![
+                    Span::styled("▶ ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        cur.track.title.clone(),
+                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if artist.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ·  {artist}")
+                        },
+                        Style::default().fg(theme.fg_muted),
+                    ),
+                ]);
+                frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
+                y += 2;
+            }
         }
-        None => (
-            "Nothing playing".to_string(),
-            "Press / to search or F for For You".to_string(),
-            "IDLE  ·  ODED READY".to_string(),
-            "-",
+    }
+
+    // Section: Quick Picks / Recommended For You
+    if y >= inner.y + inner.height {
+        return;
+    }
+    let ctx = state
+        .for_you_context
+        .as_deref()
+        .unwrap_or("personalized · local taste");
+    let hdr = Line::from(vec![
+        Span::styled(
+            "Quick picks",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         ),
-    };
-
-    let (text_area, secondary_area) = if let Some(art) = art_opt {
-        render_art_placeholder(frame, art, state, theme);
-        let right_x = art.x + art.width + 3;
-        let right_w = area.x + area.width - right_x;
-        let right_w = right_w.saturating_sub(2);
-        let top_y = art.y;
-        let transport_h = 10u16.min(area.height.saturating_sub(2));
-        let ta = Rect::new(right_x, top_y, right_w, transport_h);
-        let sec_y = top_y + transport_h + 1;
-        let sec_h = (area.y + area.height).saturating_sub(sec_y + 1);
-        let sa = if sec_h >= 4 {
-            Some(Rect::new(right_x, sec_y, right_w, sec_h))
-        } else {
-            None
-        };
-        (ta, sa)
-    } else {
-        let pad_x = if area.width >= 90 { 4 } else { 2 };
-        let inner_w = area.width.saturating_sub(pad_x * 2);
-        let inner_y = area.y + 1;
-        let transport_h = 8u16.min(area.height.saturating_sub(2));
-        let ta = Rect::new(area.x + pad_x, inner_y, inner_w, transport_h);
-        let sec_y = inner_y + transport_h + 1;
-        let sec_h = (area.y + area.height).saturating_sub(sec_y);
-        let sa = if sec_h >= 3 {
-            Some(Rect::new(area.x + pad_x, sec_y, inner_w, sec_h))
-        } else {
-            None
-        };
-        (ta, sa)
-    };
-
-    // Context label
-    let mut y = text_area.y;
-    let max_y = text_area.y + text_area.height;
-    if y < max_y {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                context_line,
-                Style::default().fg(theme.fg_dim),
-            )),
-            Rect::new(text_area.x, y, text_area.width, 1),
-        );
-        y += 2;
-    }
-
-    // Track title (H1 bold)
-    if y < max_y {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                title,
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            )),
-            Rect::new(text_area.x, y, text_area.width, 1),
-        );
+        Span::styled(format!("  {ctx}"), Style::default().fg(theme.fg_dim)),
+    ]);
+    frame.render_widget(Paragraph::new(hdr), Rect::new(inner.x, y, inner.width, 1));
+    y += 1;
+    if y < inner.y + inner.height {
+        render_hairline(frame, Rect::new(inner.x, y, inner.width, 1), theme);
         y += 1;
     }
 
-    // Artist · Album
-    if y < max_y {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                artist_album,
-                Style::default().fg(theme.fg_muted),
-            )),
-            Rect::new(text_area.x, y, text_area.width, 1),
-        );
-        y += 2;
+    let list_h = (inner.y + inner.height).saturating_sub(y);
+    if list_h == 0 {
+        return;
     }
+    let list_area = Rect::new(inner.x, y, inner.width, list_h);
 
-    // Clean thin progress bar (no noisy centered text inside bar)
-    let dur = state.duration_secs.unwrap_or(0.0);
-    let ratio = if dur > 0.0 {
-        (state.position_secs / dur).clamp(0.0, 1.0)
+    if !state.for_you_items.is_empty() {
+        let items: Vec<ListItem> = state
+            .for_you_items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let sel = i == state.for_you_cursor && !state.queue_focus;
+                let bg = if sel { theme.bg_raise } else { theme.bg_panel };
+                let dur = item
+                    .duration_secs
+                    .map(|d| format_duration(d as f64))
+                    .unwrap_or_default();
+                let l1 = Line::from(vec![
+                    Span::styled(
+                        if sel { "▌ " } else { "  " },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(format!("{:02}  ", i + 1), Style::default().fg(theme.fg_dim)),
+                    Span::styled(
+                        item.title.clone(),
+                        Style::default().fg(theme.fg).add_modifier(if sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                    Span::styled(
+                        format!("  ·  {}", item.artist),
+                        Style::default().fg(theme.fg_muted),
+                    ),
+                    Span::styled(format!("  [{dur}]"), Style::default().fg(theme.fg_dim)),
+                ]);
+                ListItem::new(l1).style(Style::default().bg(bg))
+            })
+            .collect();
+        let mut ls = ratatui::widgets::ListState::default();
+        ls.select(Some(
+            state
+                .for_you_cursor
+                .min(state.for_you_items.len().saturating_sub(1)),
+        ));
+        frame.render_stateful_widget(List::new(items), list_area, &mut ls);
+    } else if !state.queue.is_empty() {
+        let items: Vec<ListItem> = state
+            .queue
+            .iter()
+            .take(12)
+            .map(|q| {
+                let is_cur = state
+                    .current
+                    .as_ref()
+                    .map(|c| c.item_id == q.item_id)
+                    .unwrap_or(false);
+                let artist = q.track.artist.as_deref().unwrap_or("");
+                let orig = origin_label(&q.origin);
+                let line = Line::from(vec![
+                    Span::styled(
+                        if is_cur { "▶ " } else { "  " },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        q.track.title.clone(),
+                        Style::default().fg(if is_cur { theme.accent } else { theme.fg }),
+                    ),
+                    Span::styled(
+                        if artist.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ·  {artist}")
+                        },
+                        Style::default().fg(theme.fg_muted),
+                    ),
+                    Span::styled(format!("  {orig}"), Style::default().fg(theme.fg_dim)),
+                ]);
+                ListItem::new(line)
+            })
+            .collect();
+        frame.render_widget(List::new(items), list_area);
     } else {
-        0.0
-    };
-    if y < max_y {
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(theme.accent).bg(theme.bg_raise))
-            .ratio(ratio)
-            .label("");
-        frame.render_widget(gauge, Rect::new(text_area.x, y, text_area.width, 1));
-        y += 1;
-    }
-
-    // Elapsed / remaining timestamps on row below bar
-    if y < max_y {
-        let elapsed = format_duration(state.position_secs);
-        let right = if dur > 0.0 {
-            let rem = (dur - state.position_secs).max(0.0);
-            format!("-{}", format_duration(rem))
-        } else {
-            "--:--".to_string()
-        };
-        let left = if dur > 0.0 {
-            format!("{elapsed} / {}", format_duration(dur))
-        } else {
-            elapsed
-        };
-        let gap = (text_area.width as usize).saturating_sub(left.len() + right.len());
-        let line = format!("{left}{}{right}", " ".repeat(gap));
         frame.render_widget(
-            Paragraph::new(Span::styled(line, Style::default().fg(theme.fg_dim))),
-            Rect::new(text_area.x, y, text_area.width, 1),
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Press / to search YouTube Music or paste a Spotify playlist URL.",
+                    Style::default().fg(theme.fg_muted),
+                )),
+                Line::from(Span::styled(
+                    "Press R on Explore to generate your local For You mix.",
+                    Style::default().fg(theme.fg_dim),
+                )),
+            ]),
+            list_area,
         );
-        y += 2;
-    }
-
-    // Compact calm state line
-    if y < max_y {
-        let lamp_color = match state.state {
-            PlayState::Playing => theme.on_air,
-            PlayState::Paused => theme.paused,
-            PlayState::Stopped => theme.fg_dim,
-        };
-        let mut meta_parts = vec![format!("{}%", state.volume)];
-        if (state.speed - 1.0).abs() > 0.01 || wide {
-            meta_parts.push(format!("{:.1}×", state.speed));
-        }
-        meta_parts.push(state.eq.as_str().to_string());
-        if state.normalize && wide {
-            meta_parts.push("norm".to_string());
-        }
-        if state.shuffle {
-            meta_parts.push("shuffle".to_string());
-        }
-        if wide {
-            meta_parts.push(source_label.to_string());
-        }
-        let meta = format!("   {}", meta_parts.join("   "));
-        let line = Line::from(vec![
-            Span::styled(
-                play_state_lamp(state.state.as_str()),
-                Style::default().fg(lamp_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(meta, Style::default().fg(theme.fg_muted)),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(text_area.x, y, text_area.width, 1),
-        );
-    }
-
-    // Secondary synced lyrics preview directly beneath transport
-    if let Some(sec) = secondary_area {
-        render_hairline(frame, Rect::new(sec.x, sec.y, sec.width, 1), theme);
-        if sec.height >= 3 {
-            let lyr_area = Rect::new(sec.x, sec.y + 1, sec.width, sec.height - 1);
-            render_lyrics(frame, lyr_area, state, theme, false);
-        }
     }
 }
 
@@ -542,102 +758,58 @@ fn render_art_placeholder(frame: &mut Frame, art: Rect, state: &UiState, theme: 
     );
     let cy = art.y + art.height / 2;
     let glyph = if state.current.is_some() { "♪" } else { "·" };
-    let line = Line::from(Span::styled(glyph, Style::default().fg(theme.fg_dim)));
     let gx = art.x + art.width / 2;
     if gx < art.x + art.width && cy < art.y + art.height {
-        frame.render_widget(Paragraph::new(line), Rect::new(gx, cy, 1, 1));
-    }
-    if art.height >= 4 {
-        let hint = if state.current.is_some() {
-            "cover"
-        } else {
-            "ode"
-        };
-        let hw = hint.len() as u16;
-        let hx = art.x + art.width.saturating_sub(hw) / 2;
-        if cy + 2 < art.y + art.height {
-            frame.render_widget(
-                Paragraph::new(Span::styled(hint, Style::default().fg(theme.fg_dim))),
-                Rect::new(hx, cy + 2, hw.min(art.width), 1),
-            );
-        }
+        frame.render_widget(
+            Paragraph::new(Span::styled(glyph, Style::default().fg(theme.fg_dim))),
+            Rect::new(gx, cy, 1, 1),
+        );
     }
 }
 
-fn render_queue_drawer(frame: &mut Frame, body: Rect, state: &UiState, theme: &Theme) {
-    let dw = body.width.saturating_sub(14).clamp(32, 48).min(body.width);
-    let drawer = Rect::new(body.x + body.width - dw, body.y, dw, body.height);
-    frame.render_widget(Clear, drawer);
-    render_queue_rail(frame, drawer, state, theme, false);
-}
-
-fn render_queue_rail(
-    frame: &mut Frame,
-    area: Rect,
-    state: &UiState,
-    theme: &Theme,
-    full_page: bool,
-) {
+fn render_right_panel(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     frame.render_widget(
         Block::default().style(Style::default().bg(theme.bg_rail).fg(theme.fg)),
         area,
     );
-
-    let inner = if !full_page && area.width > 4 {
-        // Draw a single clean vertical hairline on the left edge (zero box soup).
-        let div_color = if state.queue_focus {
-            theme.border_focus
-        } else {
-            theme.border
-        };
-        for row in area.y..area.y + area.height {
-            frame.render_widget(
-                Paragraph::new(Span::styled("│", Style::default().fg(div_color))),
-                Rect::new(area.x, row, 1, 1),
-            );
-        }
-        Rect::new(
-            area.x + 2,
-            area.y,
-            area.width.saturating_sub(3),
-            area.height,
-        )
-    } else {
-        let pad = if area.width >= 90 { 4 } else { 2 };
-        Rect::new(
-            area.x + pad,
-            area.y,
-            area.width.saturating_sub(pad * 2),
-            area.height,
-        )
-    };
-
-    if inner.height < 2 || inner.width < 10 {
+    for row in area.y..area.y + area.height {
+        frame.render_widget(
+            Paragraph::new(Span::styled("│", Style::default().fg(theme.border))),
+            Rect::new(area.x, row, 1, 1),
+        );
+    }
+    let inner = Rect::new(
+        area.x + 2,
+        area.y,
+        area.width.saturating_sub(3),
+        area.height,
+    );
+    if inner.height < 3 || inner.width < 12 {
         return;
     }
 
-    // Header
-    let left_hdr = format!("Queue  {}", state.queue.len());
-    let right_hdr = if full_page {
-        "j/k move  Enter play"
+    // Header: Up Next | Lyrics   (q hide)
+    let up_next_style = if state.right_tab == RightTab::UpNext {
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
     } else {
-        "q hide"
+        Style::default().fg(theme.fg_dim)
     };
-    let gap = (inner.width as usize).saturating_sub(left_hdr.len() + right_hdr.len());
-    let hdr_line = Line::from(vec![
-        Span::styled(
-            "Queue",
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {}", state.queue.len()),
-            Style::default().fg(theme.fg_dim),
-        ),
+    let lyr_style = if state.right_tab == RightTab::Lyrics {
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg_dim)
+    };
+    let hide = "q hide";
+    let gap = (inner.width as usize).saturating_sub(18 + hide.len());
+    let hdr = Line::from(vec![
+        Span::styled("Up Next", up_next_style),
+        Span::styled("  │  ", Style::default().fg(theme.border)),
+        Span::styled("Lyrics", lyr_style),
         Span::raw(" ".repeat(gap)),
-        Span::styled(right_hdr, Style::default().fg(theme.fg_dim)),
+        Span::styled(hide, Style::default().fg(theme.fg_dim)),
     ]);
     frame.render_widget(
-        Paragraph::new(hdr_line),
+        Paragraph::new(hdr),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     render_hairline(
@@ -646,12 +818,80 @@ fn render_queue_rail(
         theme,
     );
 
-    let list_area = Rect::new(
+    let body = Rect::new(
         inner.x,
         inner.y + 2,
         inner.width,
         inner.height.saturating_sub(2),
     );
+    match state.right_tab {
+        RightTab::UpNext => render_queue_items(frame, body, state, theme, false),
+        RightTab::Lyrics => render_lyrics(frame, body, state, theme, false),
+    }
+}
+
+fn render_queue_drawer(frame: &mut Frame, body: Rect, state: &UiState, theme: &Theme) {
+    let dw = body.width.saturating_sub(14).clamp(32, 48).min(body.width);
+    let drawer = Rect::new(body.x + body.width - dw, body.y, dw, body.height);
+    frame.render_widget(Clear, drawer);
+    render_right_panel(frame, drawer, state, theme);
+}
+
+fn render_queue_list(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    full_page: bool,
+) {
+    let pad = if area.width >= 60 { 3 } else { 1 };
+    let inner = Rect::new(
+        area.x + pad,
+        area.y + 1,
+        area.width.saturating_sub(pad * 2),
+        area.height.saturating_sub(1),
+    );
+    if inner.height < 3 {
+        return;
+    }
+    let hdr = Line::from(vec![
+        Span::styled(
+            "Queue",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}", state.queue.len()),
+            Style::default().fg(theme.fg_dim),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    render_hairline(
+        frame,
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        theme,
+    );
+    let body = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    render_queue_items(frame, body, state, theme, full_page);
+}
+
+fn render_queue_items(
+    frame: &mut Frame,
+    list_area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    full_page: bool,
+) {
+    if list_area.height == 0 || list_area.width < 8 {
+        return;
+    }
     if state.queue.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
@@ -661,7 +901,7 @@ fn render_queue_rail(
                     Style::default().fg(theme.fg_muted),
                 )),
                 Line::from(Span::styled(
-                    "Press / to search or F for For You.",
+                    "Search above or press F for For You.",
                     Style::default().fg(theme.fg_dim),
                 )),
             ]),
@@ -669,8 +909,7 @@ fn render_queue_rail(
         );
         return;
     }
-
-    let two_line = list_area.height >= 12 && list_area.width >= 26;
+    let two_line = list_area.height >= 10 && list_area.width >= 24;
     let items: Vec<ListItem> = state
         .queue
         .iter()
@@ -688,10 +927,12 @@ fn render_queue_rail(
                 .track
                 .duration_secs
                 .map(|d| format_duration(d as f64))
-                .unwrap_or_else(|| "".to_string());
+                .unwrap_or_default();
             let artist = q.track.artist.as_deref().unwrap_or("");
             let bg = if is_sel {
                 theme.bg_raise
+            } else if full_page {
+                theme.bg_panel
             } else {
                 theme.bg_rail
             };
@@ -699,12 +940,12 @@ fn render_queue_rail(
 
             if two_line {
                 let prefix_len = 3;
-                let max_title = (list_area.width as usize)
+                let max_t = (list_area.width as usize)
                     .saturating_sub(prefix_len + dur.len() + 1)
                     .max(6);
-                let title_trunc = truncate_chars(&q.track.title, max_title);
+                let t = truncate_chars(&q.track.title, max_t);
                 let gap = (list_area.width as usize)
-                    .saturating_sub(prefix_len + title_trunc.chars().count() + dur.len());
+                    .saturating_sub(prefix_len + t.chars().count() + dur.len());
                 let l1 = Line::from(vec![
                     Span::styled(
                         sel_bar,
@@ -715,7 +956,7 @@ fn render_queue_rail(
                         Style::default().fg(if is_cur { theme.accent } else { theme.fg_dim }),
                     ),
                     Span::styled(
-                        title_trunc,
+                        t,
                         Style::default()
                             .fg(title_fg)
                             .add_modifier(if is_cur || is_sel {
@@ -727,22 +968,21 @@ fn render_queue_rail(
                     Span::raw(" ".repeat(gap)),
                     Span::styled(dur, Style::default().fg(theme.fg_dim)),
                 ]);
-                let sub_trunc =
-                    truncate_chars(artist, (list_area.width as usize).saturating_sub(3));
+                let sub = truncate_chars(artist, (list_area.width as usize).saturating_sub(3));
                 let l2 = Line::from(vec![
                     Span::styled(
                         if is_sel { "▌  " } else { "   " },
                         Style::default().fg(theme.accent),
                     ),
-                    Span::styled(sub_trunc, Style::default().fg(theme.fg_muted)),
+                    Span::styled(sub, Style::default().fg(theme.fg_muted)),
                 ]);
                 ListItem::new(vec![l1, l2]).style(Style::default().bg(bg))
             } else {
                 let max_t = (list_area.width as usize).saturating_sub(4 + dur.len());
-                let title_trunc = truncate_chars(&q.track.title, max_t.max(6));
-                let gap = (list_area.width as usize)
-                    .saturating_sub(3 + title_trunc.chars().count() + dur.len());
-                let l1 = Line::from(vec![
+                let t = truncate_chars(&q.track.title, max_t.max(6));
+                let gap =
+                    (list_area.width as usize).saturating_sub(3 + t.chars().count() + dur.len());
+                ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("{sel_bar}{play_mark} "),
                         Style::default().fg(if is_cur || is_sel {
@@ -751,16 +991,15 @@ fn render_queue_rail(
                             theme.fg_dim
                         }),
                     ),
-                    Span::styled(title_trunc, Style::default().fg(title_fg)),
+                    Span::styled(t, Style::default().fg(title_fg)),
                     Span::raw(" ".repeat(gap)),
                     Span::styled(dur, Style::default().fg(theme.fg_dim)),
-                ]);
-                ListItem::new(l1).style(Style::default().bg(bg))
+                ]))
+                .style(Style::default().bg(bg))
             }
         })
         .collect();
-
-    let mut list_state = ratatui::widgets::ListState::default();
+    let mut ls = ratatui::widgets::ListState::default();
     let sel = if state.queue_focus || full_page {
         state.queue_cursor
     } else {
@@ -770,8 +1009,8 @@ fn render_queue_rail(
             .and_then(|c| state.queue.iter().position(|q| q.item_id == c.item_id))
             .unwrap_or(state.queue_cursor)
     };
-    list_state.select(Some(sel.min(state.queue.len().saturating_sub(1))));
-    frame.render_stateful_widget(List::new(items), list_area, &mut list_state);
+    ls.select(Some(sel.min(state.queue.len().saturating_sub(1))));
+    frame.render_stateful_widget(List::new(items), list_area, &mut ls);
 }
 
 fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, full_page: bool) {
@@ -779,7 +1018,7 @@ fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         return;
     }
     let inner = if full_page {
-        let pad = if area.width >= 90 { 6 } else { 2 };
+        let pad = if area.width >= 60 { 5 } else { 2 };
         let hdr = Rect::new(
             area.x + pad,
             area.y + 1,
@@ -802,21 +1041,11 @@ fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
             area.height.saturating_sub(4),
         )
     } else {
-        frame.render_widget(
-            Paragraph::new(Span::styled("Lyrics", Style::default().fg(theme.fg_dim))),
-            Rect::new(area.x, area.y, area.width, 1),
-        );
-        Rect::new(
-            area.x,
-            area.y + 2,
-            area.width,
-            area.height.saturating_sub(2),
-        )
+        area
     };
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-
     if !state.synced_lyrics.is_empty() {
         let active = state.active_lyric_index().unwrap_or(0);
         let h = inner.height as usize;
@@ -866,24 +1095,29 @@ fn render_lyrics(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
 }
 
 fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let pad = if area.width >= 90 { 4 } else { 2 };
+    let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
         area.y + 1,
         area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(1),
     );
-    if inner.height < 3 {
+    if inner.height < 4 {
         return;
     }
+    render_mood_chips(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        state,
+        theme,
+    );
 
     let ctx = state
         .for_you_context
         .as_deref()
         .unwrap_or("local taste · bandit + mmr");
     let hints = "Enter play  a queue  R refresh";
-    let left_len = "For You  ".len() + ctx.len();
-    let gap = (inner.width as usize).saturating_sub(left_len + hints.len());
+    let gap = (inner.width as usize).saturating_sub("For You  ".len() + ctx.len() + hints.len());
     let hdr = Line::from(vec![
         Span::styled(
             "For You",
@@ -895,19 +1129,19 @@ fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
     ]);
     frame.render_widget(
         Paragraph::new(hdr),
-        Rect::new(inner.x, inner.y, inner.width, 1),
+        Rect::new(inner.x, inner.y + 2, inner.width, 1),
     );
     render_hairline(
         frame,
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        Rect::new(inner.x, inner.y + 3, inner.width, 1),
         theme,
     );
 
     let list_area = Rect::new(
         inner.x,
-        inner.y + 2,
+        inner.y + 4,
         inner.width,
-        inner.height.saturating_sub(2),
+        inner.height.saturating_sub(4),
     );
     if state.for_you_loading {
         frame.render_widget(
@@ -933,7 +1167,6 @@ fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
         );
         return;
     }
-
     let items: Vec<ListItem> = state
         .for_you_items
         .iter()
@@ -984,50 +1217,35 @@ fn render_for_you(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
 }
 
 fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let pad = if area.width >= 90 { 4 } else { 2 };
+    let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
         area.y + 1,
         area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(1),
     );
     if inner.height < 3 {
         return;
     }
-
-    let cursor = if state.browse_editing { "▎" } else { "" };
-    let input_line = if state.browse_query.is_empty() && !state.browse_editing {
-        Line::from(vec![
-            Span::styled("/  ", Style::default().fg(theme.accent)),
-            Span::styled(
-                "Search music or paste a Spotify playlist URL",
-                Style::default().fg(theme.fg_dim),
-            ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("/  ", Style::default().fg(theme.accent)),
-            Span::styled(state.browse_query.clone(), Style::default().fg(theme.fg)),
-            Span::styled(cursor, Style::default().fg(theme.accent)),
-        ])
-    };
+    let hdr = Line::from(vec![
+        Span::styled(
+            "Search results",
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {} items", state.browse_results.len()),
+            Style::default().fg(theme.fg_dim),
+        ),
+    ]);
     frame.render_widget(
-        Paragraph::new(input_line),
+        Paragraph::new(hdr),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let rule_color = if state.browse_editing {
-        theme.border_focus
-    } else {
-        theme.border
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(rule_color),
-        )),
+    render_hairline(
+        frame,
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        theme,
     );
-
     let list_area = Rect::new(
         inner.x,
         inner.y + 2,
@@ -1036,8 +1254,10 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
     );
     if state.browse_results.is_empty() {
         frame.render_widget(
-            Paragraph::new("Search YouTube Music or paste a Spotify URL.")
-                .style(Style::default().fg(theme.fg_dim)),
+            Paragraph::new(
+                "Type in the search bar above (/) to find songs, albums, or paste a Spotify URL.",
+            )
+            .style(Style::default().fg(theme.fg_dim)),
             list_area,
         );
         return;
@@ -1083,12 +1303,12 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) 
 }
 
 fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let pad = if area.width >= 90 { 4 } else { 2 };
+    let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
         area.y + 1,
         area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(1),
     );
     if inner.height < 3 {
         return;
@@ -1105,7 +1325,6 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
         theme,
     );
-
     let list_area = Rect::new(
         inner.x,
         inner.y + 2,
@@ -1114,7 +1333,7 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
     );
     if state.library_items.is_empty() {
         frame.render_widget(
-            Paragraph::new("No library cache yet. Run `ode yt sync`.")
+            Paragraph::new("No library cache yet. Run `ode yt sync` or create playlists.")
                 .style(Style::default().fg(theme.fg_dim)),
             list_area,
         );
@@ -1164,12 +1383,12 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
 }
 
 fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let pad = if area.width >= 90 { 4 } else { 2 };
+    let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
         area.x + pad,
         area.y + 1,
         area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(1),
     );
     if inner.height < 3 {
         return;
@@ -1190,7 +1409,6 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
         theme,
     );
-
     let list_area = Rect::new(
         inner.x,
         inner.y + 2,
@@ -1222,44 +1440,135 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
     frame.render_widget(List::new(items), list_area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
-    let (left, left_color) = if let Some(msg) = &state.status_message {
-        let color = if msg.starts_with("ERR") || msg.starts_with("Disconnected") {
-            theme.danger
-        } else {
-            theme.ok
-        };
-        (format!(" {msg}"), color)
-    } else {
-        (
-            " Space play/pause   n/p next   / search   F for you   : command   q queue   ? help"
-                .to_string(),
-            theme.fg_dim,
-        )
-    };
-    let dur = state.duration_secs.unwrap_or(0.0);
-    let right = if dur > 0.0 {
-        format!(
-            "{} / {} ",
-            format_duration(state.position_secs),
-            format_duration(dur)
-        )
-    } else {
-        String::new()
-    };
-    let rw = right.len() as u16;
+fn render_player_deck(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme) {
     frame.render_widget(
-        Block::default().style(Style::default().bg(theme.bg_base)),
+        Block::default().style(Style::default().bg(theme.bg_base).fg(theme.fg)),
         area,
     );
+    if area.height == 0 {
+        return;
+    }
+
+    // Row 0: full-width timeline scrubber (`1:05 ━━━━────── 3:14`)
+    let dur = state.duration_secs.unwrap_or(0.0);
+    let ratio = if dur > 0.0 {
+        (state.position_secs / dur).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let elapsed = format!(" {:>4} ", format_duration(state.position_secs));
+    let total = if dur > 0.0 {
+        format!(" {:>4} ", format_duration(dur))
+    } else {
+        " --:--".to_string()
+    };
+    let bar_w = area.width.saturating_sub(14);
     frame.render_widget(
-        Paragraph::new(Span::styled(left, Style::default().fg(left_color))),
-        Rect::new(area.x, area.y, area.width.saturating_sub(rw), 1),
+        Paragraph::new(Span::styled(elapsed, Style::default().fg(theme.fg_dim))),
+        Rect::new(area.x, area.y, 7.min(area.width), 1),
     );
-    if rw > 0 && area.width > rw {
+    if bar_w >= 4 {
+        let gauge = Gauge::default()
+            .gauge_style(Style::default().fg(theme.accent).bg(theme.bg_raise))
+            .ratio(ratio)
+            .label("");
+        frame.render_widget(gauge, Rect::new(area.x + 7, area.y, bar_w, 1));
+    }
+    if area.width >= 14 {
         frame.render_widget(
-            Paragraph::new(Span::styled(right, Style::default().fg(theme.fg_dim))),
-            Rect::new(area.x + area.width - rw, area.y, rw, 1),
+            Paragraph::new(Span::styled(total, Style::default().fg(theme.fg_dim))),
+            Rect::new(area.x + area.width - 7, area.y, 7, 1),
+        );
+    }
+
+    // Row 1: transport controls + song/artist/album + right action controls
+    if area.height >= 2 {
+        let play_glyph = match state.state {
+            PlayState::Playing => "❚❚",
+            _ => "▶",
+        };
+        let (title, sub) = match &state.current {
+            Some(c) => {
+                let a = c.track.artist.as_deref().unwrap_or("");
+                let al = c.track.album.as_deref().unwrap_or("");
+                let s = if al.is_empty() {
+                    a.to_string()
+                } else {
+                    format!("{a} · {al}")
+                };
+                (c.track.title.clone(), s)
+            }
+            None => ("Nothing playing".to_string(), "".to_string()),
+        };
+        let right_controls = format!(
+            "♥  ✕  {}  {}  {:>3}% ",
+            if state.shuffle { "⇆" } else { "·" },
+            match state.repeat {
+                crate::types::RepeatMode::Off => "·",
+                crate::types::RepeatMode::All => "↻",
+                crate::types::RepeatMode::One => "①",
+            },
+            state.volume
+        );
+        let rw = right_controls.chars().count() as u16;
+        let max_left = area.width.saturating_sub(rw + 1);
+        let left_line = Line::from(vec![
+            Span::raw("  "),
+            Span::styled("⏮  ", Style::default().fg(theme.fg_muted)),
+            Span::styled(
+                format!("{play_glyph}  "),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("⏭   ", Style::default().fg(theme.fg_muted)),
+            Span::styled(
+                truncate_chars(&title, max_left.saturating_sub(14).min(36) as usize),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if sub.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {}", truncate_chars(&sub, 28))
+                },
+                Style::default().fg(theme.fg_muted),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(left_line),
+            Rect::new(area.x, area.y + 1, max_left, 1),
+        );
+        if area.width > rw {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    right_controls,
+                    Style::default().fg(theme.fg_muted),
+                )),
+                Rect::new(area.x + area.width - rw, area.y + 1, rw, 1),
+            );
+        }
+    }
+
+    // Row 2: quiet status / key hints
+    if area.height >= 3 {
+        let (msg, color) = if let Some(m) = &state.status_message {
+            let c = if m.starts_with("ERR") || m.starts_with("Disconnected") {
+                theme.danger
+            } else {
+                theme.ok
+            };
+            (format!(" {m}"), c)
+        } else {
+            (
+                " b sidebar  / search  Space play/pause  l like  x skip  L lyrics  q queue  : cmd  ? help"
+                    .to_string(),
+                theme.fg_dim,
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(color))),
+            Rect::new(area.x, area.y + 2, area.width, 1),
         );
     }
 }
@@ -1362,29 +1671,27 @@ fn render_palette(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
 }
 
 fn render_help(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let rect = centered_rect(60, 18, area);
+    let rect = centered_rect(60, 19, area);
     frame.render_widget(Clear, rect);
     let help = "\
+b / ≡       Toggle left sidebar (Home/Explore/Library)
+/           Focus top search bar (YT Music / Spotify)
 Space       Play / Pause
 n / p       Next / Previous track
 s           Stop playback
 ← / →       Seek -10s / +10s
 + / -       Volume +5% / -5%
-1-7         Now Playing / Queue / Lyrics / For You / ...
-L / F / A   Lyrics focus / For You / Toggle artwork
-q           Toggle Queue rail (wide) or drawer (narrow)
-Tab         Switch focus (main / queue) or cycle view
+1-7         Home / Queue / Lyrics / Explore / Search / ...
+L           Toggle Lyrics in right panel
+F / R       Open Explore (For You) / Refresh picks
+q           Toggle right panel (Up Next / Lyrics)
+Tab         Switch focus (main / queue)
 j / k       Move cursor      Enter  Play selected
 l / x       Like / Dislike & skip (local taste)
-a           Queue next (Browse / For You)
+a           Queue next (Search / Explore)
 d / J / K   Remove / Move down / Move up in queue
-c / S / r   Clear played / Shuffle / Repeat
-/           Search YT Music or paste Spotify URL
 : / Ctrl+P  Command palette (EQ, sleep, themes)
 y / n / v   Approve / Reject / Inspect proposal
-u           Undo last action
-t           Cycle theme
-Mouse       Click progress to seek · scroll lists
 Q / Ctrl+C  Detach UI (audio keeps playing)";
     let block = Block::default()
         .title(Span::styled(

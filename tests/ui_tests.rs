@@ -210,16 +210,21 @@ fn studio_queue_rail_toggle_and_artwork_layout() {
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let open_text = buffer_text(&term);
     assert!(open_text.contains("q hide"), "expected open queue rail");
-    let art_open = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("hero art slot");
-    assert!(art_open.width >= 24 && art_open.height >= 12);
+    let art_open = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("sidebar art slot");
+    assert!(art_open.width >= 16 && art_open.height >= 7);
 
-    // Collapsing the rail hides `q hide` and expands the artwork hero slot.
+    // Collapsing the right panel hides `q hide`; toggling sidebar shifts artwork layout.
     s.queue_rail_open = false;
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let closed_text = buffer_text(&term);
-    assert!(!closed_text.contains("q hide"), "expected collapsed rail");
-    let art_closed = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("expanded hero art");
-    assert!(art_closed.width >= art_open.width);
+    assert!(!closed_text.contains("q hide"), "expected collapsed panel");
+    let art_closed = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("sidebar art");
+    assert_eq!(art_closed.width, art_open.width);
+
+    // Collapsing the left sidebar hides the sidebar artwork slot cleanly.
+    s.sidebar_open = false;
+    assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_none());
+    s.sidebar_open = true;
 
     // Overlays and narrow screens suppress artwork emission.
     s.palette_open = true;
@@ -267,7 +272,10 @@ fn now_playing_removes_box_soup_and_keeps_clean_chrome() {
     assert!(!txt.contains('┘'), "unexpected box corner in main layout");
     assert!(txt.contains("Get Lucky"));
     assert!(txt.contains("ON AIR"));
+    assert!(txt.contains("Up Next"));
     assert!(txt.contains("Lyrics"));
+    assert!(txt.contains("≡"));
+    assert!(txt.contains("Quick picks"));
 }
 
 #[test]
@@ -292,10 +300,10 @@ fn top_bar_tab_hit_test_and_extreme_sizes_never_panic() {
     let mut s = sample_state();
     s.tab = ActiveTab::NowPlaying;
     assert_eq!(
-        top_bar_tab_at(Rect::new(0, 0, 120, 40), &s, 8, 0),
+        top_bar_tab_at(Rect::new(0, 0, 120, 40), &s, 6, 0),
         Some(ActiveTab::NowPlaying)
     );
-    assert!(top_bar_tab_at(Rect::new(0, 0, 80, 24), &s, 8, 0).is_none());
+    assert!(top_bar_tab_at(Rect::new(0, 0, 80, 24), &s, 6, 0).is_none());
 
     let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
     for (w, h) in [(30, 10), (40, 12), (60, 18), (80, 24), (240, 70)] {
