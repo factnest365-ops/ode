@@ -206,6 +206,14 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         let is_track_change = name == "track_changed";
                         state.apply_event(&name, &data);
                         if is_track_change {
+                            if state
+                                .status_message
+                                .as_deref()
+                                .map(|m| m.starts_with("ERR") || m.starts_with("Loading:"))
+                                .unwrap_or(false)
+                            {
+                                state.status_message = None;
+                            }
                             spawn_lyrics_refresh(&state, paths, &action_tx);
                         }
                     }
@@ -221,16 +229,33 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 match outcome.resp {
                     Ok(v) => {
                         if v.get("ok").and_then(Value::as_bool) == Some(false) {
-                            let msg = v
-                                .pointer("/error/message")
+                            let code = v
+                                .pointer("/error/code")
                                 .and_then(Value::as_str)
-                                .unwrap_or("request rejected");
-                            state.status_message = Some(format!("ERR ({}): {msg}", outcome.method));
+                                .unwrap_or("");
+                            // Switching songs or pausing mid-resolve cancels the superseded request;
+                            // that is normal user behavior, never a red error banner.
+                            if code != "cancelled" {
+                                let msg = v
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("request rejected");
+                                state.status_message =
+                                    Some(format!("ERR ({}): {msg}", outcome.method));
+                            }
                         } else if let Some(d) = v.get("data") {
                             match outcome.method.as_str() {
                                 "status" | "toggle" | "pause" | "resume" | "stop" | "next"
                                 | "prev" | "play" | "queue.jump" => {
                                     state.apply_status(d);
+                                    if state
+                                        .status_message
+                                        .as_deref()
+                                        .map(|m| m.starts_with("ERR") || m.starts_with("Loading:"))
+                                        .unwrap_or(false)
+                                    {
+                                        state.status_message = None;
+                                    }
                                 }
                                 "lyrics" => {
                                     if let Some(lrc) = d.get("synced_lrc").and_then(Value::as_str) {

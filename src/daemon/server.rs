@@ -1277,6 +1277,13 @@ impl Reducer {
             "toggle" => {
                 if self.app.state == PlayState::Playing {
                     self.do_pause()
+                } else if self.pending_load.is_some() {
+                    // Toggling while a track is still resolving cancels the load cleanly instead of
+                    // superseding itself with a duplicate resolve request.
+                    self.cancel_pending_load("paused");
+                    self.app.state = PlayState::Paused;
+                    self.emit_state();
+                    ok(self.status_data())
                 } else {
                     match self.do_resume(reply) {
                         Some(v) => v,
