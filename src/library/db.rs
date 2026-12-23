@@ -103,6 +103,46 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS taste_events (
+    id INTEGER PRIMARY KEY,
+    track_id TEXT NOT NULL,
+    artist_norm TEXT,
+    album_norm TEXT,
+    source TEXT NOT NULL,
+    completion_ratio REAL,
+    dwell_secs REAL,
+    time_bucket TEXT NOT NULL,
+    mood_tag TEXT,
+    session_id INTEGER,
+    weight REAL NOT NULL,
+    ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_taste_events_ts ON taste_events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_taste_events_track ON taste_events(track_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_taste_events_artist ON taste_events(artist_norm, ts DESC);
+CREATE TABLE IF NOT EXISTS taste_affinities (
+    entity_kind TEXT NOT NULL,
+    entity_key TEXT NOT NULL,
+    time_bucket TEXT NOT NULL,
+    score REAL NOT NULL DEFAULT 0.0,
+    plays INTEGER NOT NULL DEFAULT 0,
+    skips INTEGER NOT NULL DEFAULT 0,
+    last_ts INTEGER NOT NULL,
+    PRIMARY KEY (entity_kind, entity_key, time_bucket)
+);
+CREATE INDEX IF NOT EXISTS idx_taste_aff_kind_bucket ON taste_affinities(entity_kind, time_bucket, score DESC);
+CREATE TABLE IF NOT EXISTS taste_sessions (
+    id INTEGER PRIMARY KEY,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    time_bucket TEXT NOT NULL,
+    active_mood TEXT,
+    seed_track_id TEXT,
+    consecutive_skips INTEGER NOT NULL DEFAULT 0,
+    mood_pivots INTEGER NOT NULL DEFAULT 0,
+    tracks_played INTEGER NOT NULL DEFAULT 0,
+    tracks_skipped INTEGER NOT NULL DEFAULT 0
+);
 INSERT OR IGNORE INTO queue_state (id) VALUES (1);
 ";
 

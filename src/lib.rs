@@ -11,6 +11,7 @@ pub mod redact;
 pub mod resolve;
 pub mod safety;
 pub mod spotify;
+pub mod taste;
 pub mod types;
 pub mod ui;
 pub mod ytmusic;

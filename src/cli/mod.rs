@@ -362,6 +362,8 @@ fn human_help() -> String {
      ode browse playlist|album|artist|moods <id|url>\n\
      ode radio [<id|url|current>] [--replace] [--count 25] | related [<id|current>]\n\
      ode mood \"<vibe>\" [--seed <id>] [--count 25]\n\
+     ode for-you [--count 25] [--explore 0.2] [--mood \"<vibe>\"] [--enqueue]\n\
+     ode taste status | reset [--propose|--confirm <token>]\n\
      ode lyrics [<id|current>] | context | history [--limit 50]\n\
      ode playlist ls|show|create|add|rm-item|rename|delete\n\
      ode import spotify <url|uri> [--save-as <name>] [--auto-accept]\n\
@@ -418,6 +420,9 @@ fn agent_help() -> Value {
             {"name": "radio", "args": "[<id|url|current>]", "flags": ["--append|--replace", "--count <n>"], "returns": {"seed": "string", "added": "int"}},
             {"name": "related", "args": "[<id|url|current>]", "flags": ["--limit <n>"], "returns": {"seed": "string", "items": "tracks"}},
             {"name": "mood", "args": "<vibe>", "flags": ["--seed <id>", "--count <n>"], "returns": {"vibe": "string", "seed": "string", "added": "int"}},
+            {"name": "for-you", "args": "", "flags": ["--count <n>", "--explore <0..1>", "--mood <vibe>", "--enqueue"], "returns": {"items": "ranked tracks", "count": "int", "entropy": "number", "time_bucket": "string", "pivot_needed": "bool", "explore": "number", "enqueued": "bool"}},
+            {"name": "taste status", "args": "", "returns": "taste engine status and top affinities"},
+            {"name": "taste reset", "args": "", "flags": ["--propose", "--confirm <token>"], "returns": {"reset": "bool"}, "note": "requires --confirm <token> (exit 4 without it; a proposal token is issued)"},
             {"name": "lyrics", "args": "[<id|url|current>]", "returns": {"synced_lrc": "string|null", "plain_text": "string|null", "cached": "bool"}},
             {"name": "context", "args": "", "returns": {"track": "track", "origin": "string", "local_play_count": "int"}},
             {"name": "import spotify", "args": "<url|uri>", "flags": ["--save-as <name>", "--auto-accept"], "returns": {"matched": "list", "low_confidence": "list", "unmatched": "list", "truncated": "bool"}},
@@ -681,6 +686,30 @@ pub fn run(args: &[String]) -> i32 {
                 json!({"vibe": vibe, "seed": seed, "count": count}),
             )
         }
+        "for-you" => {
+            let count = flag_value(&cmd_args, "--count")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(25);
+            let explore = flag_value(&cmd_args, "--explore")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.20);
+            let mood = flag_value(&cmd_args, "--mood");
+            let enqueue = cmd_args.iter().any(|a| a == "--enqueue");
+            run_simple(
+                &global,
+                &paths,
+                "for_you",
+                json!({"count": count, "explore": explore, "mood": mood, "enqueue": enqueue}),
+            )
+        }
+        "taste" => match cmd_args.first().map(|s| s.as_str()) {
+            Some("status") => run_simple(&global, &paths, "taste.status", json!({})),
+            Some("reset") => {
+                let confirm = flag_value(&cmd_args, "--confirm");
+                run_simple(&global, &paths, "taste.reset", json!({"confirm": confirm}))
+            }
+            _ => usage_err(&global, "taste requires 'status' or 'reset'"),
+        },
         "lyrics" => {
             let id = cmd_args.iter().find(|a| !a.starts_with("--")).cloned();
             run_simple(&global, &paths, "lyrics", json!({"id": id}))

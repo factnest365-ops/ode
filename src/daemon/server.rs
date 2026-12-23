@@ -366,9 +366,71 @@ impl Reducer {
     }
 
     fn finish_history(&mut self, ratio: f64, skipped: bool) {
+        let clamped = ratio.clamp(0.0, 1.0);
         if let Some(hid) = self.app.current_history_id.take() {
-            let _ = self.db.history_finish(hid, ratio.clamp(0.0, 1.0), skipped);
+            let _ = self.db.history_finish(hid, clamped, skipped);
         }
+        if let Some(item) = self.app.current_item().cloned_track() {
+            let pos = self.app.position_secs;
+            let signal = if skipped && pos < 15.0 {
+                crate::taste::SignalKind::EarlySkip
+            } else if skipped {
+                crate::taste::SignalKind::MidSkip
+            } else if clamped >= 0.80 {
+                crate::taste::SignalKind::Complete
+            } else {
+                crate::taste::SignalKind::MidSkip
+            };
+            let ev = crate::taste::TasteEvent {
+                track_id: item.id.clone(),
+                artist: item.artist.clone(),
+                album: item.album.clone(),
+                signal,
+                completion_ratio: Some(clamped),
+                dwell_secs: Some(pos),
+                mood_tag: self.active_mood.clone(),
+                session_id: None,
+                ts: crate::types::now_unix(),
+            };
+            let _ = crate::taste::record_event(self.db.conn(), &ev);
+        }
+    }
+
+    fn load_local_candidates(&self, limit: usize) -> Vec<crate::taste::Candidate> {
+        let mut stmt = match self.db.conn().prepare(
+            "SELECT id, source, source_id, source_url, title, artist, album, duration_secs, artwork_url, music_video_type, updated_at
+             FROM tracks
+             ORDER BY updated_at DESC
+             LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([limit as i64], |r| {
+            Ok(Track {
+                id: r.get(0)?,
+                source: r.get(1)?,
+                source_id: r.get(2)?,
+                source_url: r.get(3)?,
+                title: r.get(4)?,
+                artist: r.get(5)?,
+                album: r.get(6)?,
+                duration_secs: r.get(7)?,
+                artwork_url: r.get(8)?,
+                music_video_type: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok())
+            .map(|track| crate::taste::Candidate {
+                track,
+                mood_tag: None,
+                seed_origin: Some("local".to_string()),
+            })
+            .collect()
     }
 
     fn start_history(&mut self) {
@@ -1911,6 +1973,180 @@ impl Reducer {
                             ok(json!({"vibe": vibe, "seed": seed_id, "added": added}))
                         }
                         Err(e) => err(e.code(), &e.message(), e.retryable()),
+                    }
+                }
+            }
+            "for_you" => {
+                let count = params
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(25)
+                    .clamp(1, 100) as usize;
+                let explore = params
+                    .get("explore")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.20)
+                    .clamp(0.0, 1.0);
+                let mood = params
+                    .get("mood")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let enqueue = params
+                    .get("enqueue")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let mut candidates = self.load_local_candidates(300);
+                if let Some(ref vibe) = mood {
+                    if candidates.len() < count {
+                        let seed = self
+                            .app
+                            .current_item()
+                            .cloned_track()
+                            .filter(|t| t.source == "yt")
+                            .map(|t| t.source_id);
+                        if let Ok((_seed_used, tracks)) = self.yt.mood(vibe, seed.as_deref(), count)
+                        {
+                            let mut seen: std::collections::HashSet<String> =
+                                candidates.iter().map(|c| c.track.id.clone()).collect();
+                            for t in tracks {
+                                if seen.insert(t.id.clone()) {
+                                    let _ = self.db.upsert_track(&t);
+                                    candidates.push(crate::taste::Candidate {
+                                        track: t,
+                                        mood_tag: Some(vibe.clone()),
+                                        seed_origin: Some("yt_mood".to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let now = crate::types::now_unix();
+                let ctx = match crate::taste::RankContext::from_db(self.db.conn(), now) {
+                    Ok(c) => c,
+                    Err(e) => return (Some(err("db_error", &e.to_string(), false)), false),
+                };
+                let time_bucket = ctx
+                    .time_bucket
+                    .unwrap_or_else(|| crate::taste::TimeBucket::from_unix_ts(now));
+                let pivot_needed = crate::taste::taste_status(self.db.conn(), now)
+                    .map(|s| s.pivot_needed)
+                    .unwrap_or(false);
+                let opts = crate::taste::ForYouOptions {
+                    count,
+                    explore,
+                    mood,
+                    seed_artist: None,
+                };
+                let ranked = crate::taste::rank_candidates(&candidates, &ctx, &opts);
+                let entropy = crate::taste::artist_entropy(&ranked);
+                if enqueue && !ranked.is_empty() {
+                    for r in &ranked {
+                        self.app.add_item(r.track.clone(), "for_you", false);
+                    }
+                    self.persist();
+                    self.emit_queue_updated();
+                    self.audit("for_you", &format!("enqueued={}", ranked.len()));
+                }
+                ok(json!({
+                    "items": ranked,
+                    "count": ranked.len(),
+                    "entropy": entropy,
+                    "time_bucket": time_bucket.as_str(),
+                    "pivot_needed": pivot_needed,
+                    "explore": explore,
+                    "enqueued": enqueue,
+                }))
+            }
+            "taste.status" => {
+                let now = crate::types::now_unix();
+                match crate::taste::taste_status(self.db.conn(), now) {
+                    Ok(status) => ok(serde_json::to_value(status).unwrap_or(json!({}))),
+                    Err(e) => err("db_error", &e.to_string(), false),
+                }
+            }
+            "taste.reset" => {
+                let confirm = params
+                    .get("confirm")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match confirm {
+                    None => {
+                        match crate::safety::SafetyGate::create_proposal(
+                            self.db.conn(),
+                            "taste_reset",
+                            "{}",
+                            "Reset local taste history and affinities",
+                            crate::safety::DEFAULT_PROPOSAL_TTL_SECS,
+                        ) {
+                            Ok(p) => {
+                                self.emit(
+                                    "proposal_created",
+                                    serde_json::to_value(&p).unwrap_or(json!({})),
+                                );
+                                crate::safety::SafetyGate::confirmation_required_error(
+                                    "taste_reset",
+                                    &p.token,
+                                )
+                            }
+                            Err(e) => err(e.code(), &e.to_string(), false),
+                        }
+                    }
+                    Some(token) => {
+                        match crate::safety::SafetyGate::claim_for_apply(self.db.conn(), token) {
+                            Ok(prop) => {
+                                if prop.action != "taste_reset" {
+                                    let _ = crate::safety::SafetyGate::mark_applied(
+                                        self.db.conn(),
+                                        token,
+                                        "action mismatch",
+                                    );
+                                    return (
+                                        Some(err(
+                                            "invalid_argument",
+                                            "proposal token is not for taste_reset",
+                                            false,
+                                        )),
+                                        false,
+                                    );
+                                }
+                                match crate::taste::reset_taste(self.db.conn()) {
+                                    Ok(()) => {
+                                        let _ = crate::safety::SafetyGate::mark_applied(
+                                            self.db.conn(),
+                                            token,
+                                            "{\"reset\":true}",
+                                        );
+                                        let _ = crate::safety::SafetyGate::record_audit(
+                                            self.db.conn(),
+                                            actor,
+                                            "taste_reset",
+                                            "{}",
+                                            None,
+                                            Some("applied"),
+                                        );
+                                        self.emit(
+                                            "proposal_applied",
+                                            json!({"token": token, "action": "taste_reset"}),
+                                        );
+                                        ok(json!({"reset": true, "token": token}))
+                                    }
+                                    Err(e) => {
+                                        let _ = crate::safety::SafetyGate::mark_applied(
+                                            self.db.conn(),
+                                            token,
+                                            &e.to_string(),
+                                        );
+                                        err("db_error", &e.to_string(), false)
+                                    }
+                                }
+                            }
+                            Err(e) => err(e.code(), &e.to_string(), false),
+                        }
                     }
                 }
             }
