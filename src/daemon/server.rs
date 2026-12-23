@@ -2126,7 +2126,7 @@ impl Reducer {
                 };
                 let time_bucket = ctx
                     .time_bucket
-                    .unwrap_or_else(|| crate::taste::TimeBucket::from_unix_ts(now));
+                    .unwrap_or_else(|| crate::taste::TimeBucket::from_local_unix_ts(now));
                 let pivot_needed = crate::taste::taste_status(self.db.conn(), now)
                     .map(|s| s.pivot_needed)
                     .unwrap_or(false);

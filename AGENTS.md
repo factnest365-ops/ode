@@ -10,7 +10,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
    - `ode` / `ode ui` attachable `ratatui` TUI (socket-only client; zero direct DB/mpv ownership).
 2. **NO MCP.** Do not add `ode mcp` or any MCP server.
 3. **NO `tokio`, NO Electron/WebView/Node/Python, NO FFT/DSP visualizer sidecar, NO external plugin host.** Use `std::thread` + `std::sync::mpsc` + one single-threaded reducer loop (`app.rs`).
-4. **NO taste subsystem in v1** (deferred to v2): no taste-learning engine, no taste profiles, no behavioral scoring/re-ranking, no rule DSL, no taste interviews, no `taste_*` tables.
+4. **Taste subsystem (v2 amendment):** v1 shipped with no taste engine; v2 (`src/taste/mod.rs`, `docs/v2-taste-spec.md`) adds local-only EWMA + UCB1 + MMR recommendations (`taste_events`, `taste_affinities`, `taste_sessions`, no `taste_profiles` table, zero LLM/server, `< 2 MB` RAM). Destructive resets remain SafetyGate-protected (exit `4`).
 5. **YouTube Music is primary** (direct InnerTube HTTP via `ureq` + `rustls`, `yt-dlp -f bestaudio -g --no-playlist` strictly on-demand and reaped immediately).
 6. **Spotify is public playlist import ONLY** (no login, no Premium, no Spotify playback, no Spotify recommendations). Match onto YT Music official audio (`MUSIC_VIDEO_TYPE_ATV`).
 7. **Account safety:** Cookie-auth reads are rate-limited (`<= 1 req/s` + jitter + backoff + circuit breaker) and cached in SQLite (`yt_sync_cache`). Real YT Music writes are single-action only and MUST fail with exit code `4` unless confirmed via `--propose` -> `--confirm <token>`. Never print/log cookie headers or values.

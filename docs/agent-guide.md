@@ -56,6 +56,7 @@ ode yt apply --confirm <token> --json     # executes strictly once, audited
 ode yt reject <token> --json
 ode proposals ls --json
 ode audit --limit 50 --json
+ode logs --tail 50 --json                  # timestamped redacted flight recorder (works offline)
 ode undo --last --json
 ```
 

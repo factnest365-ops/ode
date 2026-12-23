@@ -183,8 +183,7 @@ Hard constraints during greedy pick (relaxed only if pool exhausted):
 ### Daemon RPC methods (Unix socket + opt-in HTTP API)
 - `for_you` -> params `{ count?, mood?, explore?, enqueue? }`
 - `taste.status` -> params `{}`
-- `taste.reset_propose` -> params `{}`
-- `taste.reset_confirm` -> params `{ token }`
+- `taste.reset` -> params `{ confirm? }` (missing `confirm` issues a 1h proposal token in `proposals` and returns exit `4`; passing `confirm` claims and clears all 3 taste tables once)
 
 ### UI integration (minimal)
 - Single view/hotkey listing "For You" tracks with 1-line reason tag (`rediscovery`, `explore`, `mood`, `favorite`).
@@ -211,7 +210,7 @@ Hard constraints during greedy pick (relaxed only if pool exhausted):
 - Add `ode taste status --json` and `ode taste reset --propose/--confirm`.
 - **Gate:** unit tests for EWMA decay, context bucketing, skip-penalty weights, 20k row cap, two-phase reset via `proposals`.
 
-### Phase 2: Local Reranker + MMR + Bandit (`src/taste/rank.rs`)
+### Phase 2: Local Reranker + MMR + Bandit (`src/taste/mod.rs`)
 - Implement `rank_candidates(db, candidates, opts)` with UCB exploration, rediscovery bonus, cooldown penalties, and MMR diversity constraints.
 - Wire `ode for-you [--count 25] [--mood ...] [--explore 0.2] --json` (background candidate fetch + non-blocking reply).
 - **Gate:** offline deterministic eval harness on synthetic 500-event user history:

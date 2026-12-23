@@ -35,10 +35,32 @@ impl TimeBucket {
         }
     }
 
-    /// Bucket from unix timestamp using UTC hour (0..=23) when no local offset is supplied.
+    /// Bucket from unix timestamp using UTC hour (0..=23) for deterministic tests.
     pub fn from_unix_ts(ts: i64) -> Self {
         let secs_in_day = ts.rem_euclid(86_400);
         let hour = secs_in_day / 3600;
+        Self::from_hour(hour)
+    }
+
+    /// Bucket from unix timestamp using local wall-clock hour via `localtime_r`.
+    #[cfg(unix)]
+    pub fn from_local_unix_ts(ts: i64) -> Self {
+        let t = ts as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        let ptr = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+        if ptr.is_null() {
+            return Self::from_unix_ts(ts);
+        }
+        let tm = unsafe { tm.assume_init() };
+        Self::from_hour(tm.tm_hour as i64)
+    }
+
+    #[cfg(not(unix))]
+    pub fn from_local_unix_ts(ts: i64) -> Self {
+        Self::from_unix_ts(ts)
+    }
+
+    fn from_hour(hour: i64) -> Self {
         match hour {
             5..=11 => TimeBucket::Morning,
             12..=16 => TimeBucket::Afternoon,
@@ -187,7 +209,7 @@ impl RankContext {
         }
         Ok(RankContext {
             now_ts,
-            time_bucket: Some(TimeBucket::from_unix_ts(now_ts)),
+            time_bucket: Some(TimeBucket::from_local_unix_ts(now_ts)),
             affinities,
             total_obs,
         })
@@ -307,7 +329,7 @@ fn upsert_affinity(
 /// Record a taste event, update EWMA affinities (`global` + context bucket),
 /// update session consecutive-skip state, and prune `taste_events` beyond 20,000 rows.
 pub fn record_event(conn: &Connection, ev: &TasteEvent) -> rusqlite::Result<EventOutcome> {
-    let bucket = TimeBucket::from_unix_ts(ev.ts);
+    let bucket = TimeBucket::from_local_unix_ts(ev.ts);
     let artist_norm = norm_key(ev.artist.as_deref());
     let album_norm = norm_key(ev.album.as_deref());
     let weight = ev.signal.weight();
@@ -457,7 +479,7 @@ pub fn taste_status(conn: &Connection, now_ts: i64) -> rusqlite::Result<TasteSta
         events_count,
         affinities_count,
         sessions_count,
-        time_bucket: TimeBucket::from_unix_ts(now_ts),
+        time_bucket: TimeBucket::from_local_unix_ts(now_ts),
         pivot_needed: consecutive_skips >= CONSECUTIVE_SKIP_PIVOT_THRESHOLD,
         consecutive_skips,
         top_artists: top_affinities(conn, "artist", 5)?,
@@ -530,7 +552,7 @@ pub fn rank_candidates(
     let explore = opts.explore.clamp(0.0, 0.5);
     let bucket = ctx
         .time_bucket
-        .unwrap_or_else(|| TimeBucket::from_unix_ts(ctx.now_ts));
+        .unwrap_or_else(|| TimeBucket::from_local_unix_ts(ctx.now_ts));
     let target_mood = norm_key(opts.mood.as_deref());
     let seed_artist = norm_key(opts.seed_artist.as_deref());
     let total_ln = ((ctx.total_obs as f64) + 2.0).ln();
