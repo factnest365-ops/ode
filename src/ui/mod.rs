@@ -24,7 +24,7 @@ use std::io;
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 pub use theme::{ColorMode, Theme, ThemeKind};
-pub use views::render;
+pub use views::{artwork_layout, render};
 
 /// Background RPC completion sent back to the UI loop so the terminal never
 /// freezes waiting on `oded` and daemon errors are NEVER silently swallowed.
@@ -140,6 +140,10 @@ fn spawn_activity_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
     spawn_human_action(paths, action_tx, "audit", json!({ "limit": 40 }));
 }
 
+fn spawn_for_you_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    spawn_human_action(paths, action_tx, "for_you", json!({ "count": 25 }));
+}
+
 /// Attach the interactive TUI to the running daemon over Unix socket.
 pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let client = SocketClient::new(paths.clone());
@@ -169,7 +173,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let cache_dir = paths.cache_dir.clone();
     let mut last_art_url: Option<String> = None;
     let mut cached_art_path: Option<(String, std::path::PathBuf)> = None;
-    let mut last_art_state: Option<(String, u16, u16, u16)> = None;
+    let mut last_art_state: Option<(String, u16, u16, u16, u16)> = None;
     let mut art_visible = false;
     let mut pending_art: Option<(
         String,
@@ -284,6 +288,63 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                         }
                                     }
                                 }
+                                "for_you" => {
+                                    state.for_you_loading = false;
+                                    if let Some(arr) = d.get("items").and_then(Value::as_array) {
+                                        state.for_you_items = arr
+                                            .iter()
+                                            .filter_map(|it| {
+                                                let tr = it.get("track")?;
+                                                let src = tr
+                                                    .get("source")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("yt")
+                                                    .to_string();
+                                                let input = if src == "local" {
+                                                    tr.get("source_url")?.as_str()?.to_string()
+                                                } else {
+                                                    tr.get("source_id")?.as_str()?.to_string()
+                                                };
+                                                Some(state::ForYouItem {
+                                                    track_id: tr.get("id")?.as_str()?.to_string(),
+                                                    source: src,
+                                                    input,
+                                                    title: tr.get("title")?.as_str()?.to_string(),
+                                                    artist: tr
+                                                        .get("artist")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("Unknown")
+                                                        .to_string(),
+                                                    duration_secs: tr
+                                                        .get("duration_secs")
+                                                        .and_then(Value::as_i64),
+                                                    reason: it
+                                                        .get("reason")
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("taste")
+                                                        .to_string(),
+                                                })
+                                            })
+                                            .collect();
+                                        state.for_you_cursor = 0;
+                                    }
+                                    if let Some(b) = d.get("time_bucket").and_then(Value::as_str) {
+                                        let pivot = d
+                                            .get("pivot_needed")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        state.for_you_context = Some(if pivot {
+                                            format!("{b} · mood pivot active")
+                                        } else {
+                                            format!("{b} · local taste")
+                                        });
+                                    }
+                                    if d.get("enqueued").and_then(Value::as_bool) == Some(true) {
+                                        let n = d.get("count").and_then(Value::as_u64).unwrap_or(0);
+                                        state.status_message =
+                                            Some(format!("Queued {n} For You tracks"));
+                                    }
+                                }
                                 "audit" => {
                                     if let Some(arr) = d.get("items").and_then(Value::as_array) {
                                         state.audit_log = arr
@@ -323,8 +384,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 .map_err(|e| format!("draw error: {e}"))?;
 
             if use_kitty_art {
-                let modal_open = state.palette_open || state.help_open || state.inspect_proposal;
-                let can_show = drew_size.0 >= 110 && drew_size.1 >= 30 && !modal_open;
+                let art_slot = artwork_layout(
+                    ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1),
+                    &state,
+                );
                 let cur_url = state
                     .current
                     .as_ref()
@@ -339,7 +402,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         let cd = cache_dir.clone();
                         let u_bg = u.clone();
                         std::thread::spawn(move || {
-                            let _ = atx.send(kitty_art::ensure_art_png(&cd, &u_bg).ok());
+                            let _ = atx.send(kitty_art::ensure_art_png_sized(&cd, &u_bg, 256).ok());
                         });
                         pending_art = Some((u, arx));
                     } else if art_visible {
@@ -356,23 +419,29 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         }
                     }
                 }
-                if !can_show {
-                    if art_visible {
-                        kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
-                        art_visible = false;
-                        last_art_state = None;
+                match (art_slot, &cached_art_path) {
+                    (Some(slot), Some((url, path))) => {
+                        let want = (url.clone(), slot.x, slot.y, slot.width, slot.height);
+                        if last_art_state.as_ref() != Some(&want) {
+                            kitty_art::emit_kitty_art(
+                                terminal.backend_mut(),
+                                path,
+                                slot.x + 1,
+                                slot.y + 1,
+                                slot.width,
+                                slot.height,
+                                777,
+                            );
+                            last_art_state = Some(want);
+                            art_visible = true;
+                        }
                     }
-                } else if let Some((url, path)) = &cached_art_path {
-                    let row = if state.pending_proposals.is_empty() {
-                        2
-                    } else {
-                        5
-                    };
-                    let want = (url.clone(), row, drew_size.0, drew_size.1);
-                    if last_art_state.as_ref() != Some(&want) {
-                        kitty_art::emit_kitty_art(terminal.backend_mut(), path, 3, row, 10, 5, 777);
-                        last_art_state = Some(want);
-                        art_visible = true;
+                    _ => {
+                        if art_visible {
+                            kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
+                            art_visible = false;
+                            last_art_state = None;
+                        }
                     }
                 }
             }
@@ -384,7 +453,13 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
             };
             if event::poll(Duration::from_millis(poll_ms)).map_err(|e| e.to_string())? {
                 if let CEvent::Key(key) = event::read().map_err(|e| e.to_string())? {
-                    if handle_key(&mut state, paths, &action_tx, key) {
+                    let wide = views::is_wide_layout(ratatui::layout::Rect::new(
+                        0,
+                        0,
+                        drew_size.0,
+                        drew_size.1,
+                    ));
+                    if handle_key(&mut state, paths, &action_tx, key, wide) {
                         break;
                     }
                 }
@@ -407,6 +482,7 @@ fn handle_key(
     paths: &Paths,
     action_tx: &Sender<ActionOutcome>,
     key: KeyEvent,
+    wide: bool,
 ) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
@@ -481,9 +557,32 @@ fn handle_key(
         state.inspect_proposal = false;
         return false;
     }
+    if state.queue_drawer_open && key.code == KeyCode::Esc {
+        state.queue_drawer_open = false;
+        return false;
+    }
+    if key.code == KeyCode::Esc && state.tab != ActiveTab::NowPlaying {
+        state.tab = ActiveTab::NowPlaying;
+        state.queue_focus = false;
+        return false;
+    }
 
     match key.code {
-        KeyCode::Char('q') => return true,
+        KeyCode::Char('Q') => return true,
+        KeyCode::Char('q') => {
+            if wide {
+                state.queue_rail_open = !state.queue_rail_open;
+                if !state.queue_rail_open {
+                    state.queue_focus = false;
+                }
+            } else {
+                state.queue_drawer_open = !state.queue_drawer_open;
+                state.queue_focus = state.queue_drawer_open;
+            }
+        }
+        KeyCode::Char('A') => {
+            state.show_artwork = !state.show_artwork;
+        }
         KeyCode::Char('?') => state.help_open = !state.help_open,
         KeyCode::Char(':') => {
             state.palette_open = true;
@@ -544,71 +643,134 @@ fn handle_key(
                 spawn_human_action(paths, action_tx, m, p);
             }
         }
-        KeyCode::Char('1') => state.tab = ActiveTab::Queue,
+        KeyCode::Char('1') => {
+            state.tab = ActiveTab::NowPlaying;
+            state.queue_focus = false;
+        }
         KeyCode::Char('2') => {
+            state.tab = ActiveTab::Queue;
+            state.queue_focus = true;
+        }
+        KeyCode::Char('3') | KeyCode::Char('L') => {
             state.tab = ActiveTab::Lyrics;
+            state.queue_focus = false;
             spawn_lyrics_refresh(state, paths, action_tx);
         }
-        KeyCode::Char('3') => state.tab = ActiveTab::Browse,
-        KeyCode::Char('4') => {
-            state.tab = ActiveTab::Library;
-            spawn_library_refresh(paths, action_tx);
+        KeyCode::Char('4') | KeyCode::Char('F') => {
+            state.tab = ActiveTab::ForYou;
+            state.queue_focus = false;
+            if state.for_you_items.is_empty() && !state.for_you_loading {
+                state.for_you_loading = true;
+                spawn_for_you_refresh(paths, action_tx);
+            }
+        }
+        KeyCode::Char('R') if state.tab == ActiveTab::ForYou => {
+            state.for_you_loading = true;
+            spawn_for_you_refresh(paths, action_tx);
         }
         KeyCode::Char('5') => {
+            state.tab = ActiveTab::Browse;
+            state.queue_focus = false;
+        }
+        KeyCode::Char('6') => {
+            state.tab = ActiveTab::Library;
+            state.queue_focus = false;
+            spawn_library_refresh(paths, action_tx);
+        }
+        KeyCode::Char('7') => {
             state.tab = ActiveTab::Activity;
+            state.queue_focus = false;
             spawn_activity_refresh(paths, action_tx);
         }
         KeyCode::Tab => {
-            state.tab = state.tab.next();
-            match state.tab {
-                ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                ActiveTab::Library => spawn_library_refresh(paths, action_tx),
-                ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
-                _ => {}
+            if wide && state.queue_rail_open && state.tab != ActiveTab::Queue {
+                state.queue_focus = !state.queue_focus;
+            } else {
+                state.tab = state.tab.next();
+                match state.tab {
+                    ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                        state.for_you_loading = true;
+                        spawn_for_you_refresh(paths, action_tx);
+                    }
+                    ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                    ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
+                    _ => {}
+                }
             }
         }
         KeyCode::BackTab => {
+            state.queue_focus = false;
             state.tab = state.tab.prev();
             match state.tab {
                 ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                    state.for_you_loading = true;
+                    spawn_for_you_refresh(paths, action_tx);
+                }
                 ActiveTab::Library => spawn_library_refresh(paths, action_tx),
                 ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
                 _ => {}
             }
         }
         KeyCode::Char('/') => {
+            state.queue_focus = false;
             state.tab = ActiveTab::Browse;
             state.browse_editing = true;
         }
-        KeyCode::Enter => match state.tab {
-            ActiveTab::Queue => {
+        KeyCode::Enter => {
+            if state.queue_focus || state.tab == ActiveTab::Queue {
                 if let Some(item) = state.queue.get(state.queue_cursor) {
                     let id = item.item_id;
                     let title = item.track.title.clone();
                     spawn_human_action(paths, action_tx, "queue.jump", json!({ "item_id": id }));
                     state.status_message = Some(format!("Loading: {title}"));
                 }
-            }
-            ActiveTab::Browse => {
-                if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
-                    if res.kind == "track" || res.kind == "song" {
-                        spawn_human_action(paths, action_tx, "play", json!({ "input": res.id }));
-                        state.status_message = Some(format!("Loading: {}", res.title));
-                    } else if res.kind == "playlist" {
-                        state.status_message = Some(format!("Playlist: {}", res.title));
+            } else {
+                match state.tab {
+                    ActiveTab::ForYou => {
+                        if let Some(item) = state.for_you_items.get(state.for_you_cursor).cloned() {
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "play",
+                                json!({ "input": item.input }),
+                            );
+                            state.status_message = Some(format!("Loading: {}", item.title));
+                        }
                     }
+                    ActiveTab::Browse => {
+                        if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
+                            if res.kind == "track" || res.kind == "song" {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "play",
+                                    json!({ "input": res.id }),
+                                );
+                                state.status_message = Some(format!("Loading: {}", res.title));
+                            } else if res.kind == "playlist" {
+                                state.status_message = Some(format!("Playlist: {}", res.title));
+                            }
+                        }
+                    }
+                    ActiveTab::Library => {
+                        if let Some(item) = state.library_items.get(state.library_cursor).cloned() {
+                            if item.section == "like" || item.section == "history" {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "play",
+                                    json!({ "input": item.id }),
+                                );
+                                state.status_message = Some(format!("Loading: {}", item.title));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            ActiveTab::Library => {
-                if let Some(item) = state.library_items.get(state.library_cursor).cloned() {
-                    if item.section == "like" || item.section == "history" {
-                        spawn_human_action(paths, action_tx, "play", json!({ "input": item.id }));
-                        state.status_message = Some(format!("Loading: {}", item.title));
-                    }
-                }
-            }
-            _ => {}
-        },
+        }
         KeyCode::Char('a') if state.tab == ActiveTab::Browse => {
             if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
                 if res.kind == "track" || res.kind == "song" {
@@ -622,8 +784,21 @@ fn handle_key(
                 }
             }
         }
+        KeyCode::Char('a') if state.tab == ActiveTab::ForYou => {
+            if let Some(item) = state.for_you_items.get(state.for_you_cursor).cloned() {
+                spawn_human_action(
+                    paths,
+                    action_tx,
+                    "queue.add",
+                    json!({ "input": item.input, "next": true }),
+                );
+                state.status_message = Some(format!("Queued next: {}", item.title));
+            }
+        }
         KeyCode::Char('J') => {
-            if state.tab == ActiveTab::Queue && state.queue_cursor + 1 < state.queue.len() {
+            if (state.queue_focus || state.tab == ActiveTab::Queue)
+                && state.queue_cursor + 1 < state.queue.len()
+            {
                 let from = state.queue_cursor + 1;
                 let to = from + 1;
                 state.queue.swap(state.queue_cursor, state.queue_cursor + 1);
@@ -637,7 +812,7 @@ fn handle_key(
             }
         }
         KeyCode::Char('K') => {
-            if state.tab == ActiveTab::Queue && state.queue_cursor > 0 {
+            if (state.queue_focus || state.tab == ActiveTab::Queue) && state.queue_cursor > 0 {
                 let from = state.queue_cursor + 1;
                 let to = from - 1;
                 state.queue.swap(state.queue_cursor, state.queue_cursor - 1);
@@ -650,34 +825,56 @@ fn handle_key(
                 );
             }
         }
-        KeyCode::Char('j') | KeyCode::Down => match state.tab {
-            ActiveTab::Browse => {
-                if state.browse_cursor + 1 < state.browse_results.len() {
-                    state.browse_cursor += 1;
-                }
-            }
-            ActiveTab::Library => {
-                if state.library_cursor + 1 < state.library_items.len() {
-                    state.library_cursor += 1;
-                }
-            }
-            _ => {
+        KeyCode::Char('j') | KeyCode::Down => {
+            if state.queue_focus || state.tab == ActiveTab::Queue {
                 if state.queue_cursor + 1 < state.queue.len() {
                     state.queue_cursor += 1;
                 }
+            } else {
+                match state.tab {
+                    ActiveTab::ForYou => {
+                        if state.for_you_cursor + 1 < state.for_you_items.len() {
+                            state.for_you_cursor += 1;
+                        }
+                    }
+                    ActiveTab::Browse => {
+                        if state.browse_cursor + 1 < state.browse_results.len() {
+                            state.browse_cursor += 1;
+                        }
+                    }
+                    ActiveTab::Library => {
+                        if state.library_cursor + 1 < state.library_items.len() {
+                            state.library_cursor += 1;
+                        }
+                    }
+                    _ => {
+                        if state.queue_cursor + 1 < state.queue.len() {
+                            state.queue_cursor += 1;
+                        }
+                    }
+                }
             }
-        },
-        KeyCode::Char('k') | KeyCode::Up => match state.tab {
-            ActiveTab::Browse => {
-                state.browse_cursor = state.browse_cursor.saturating_sub(1);
-            }
-            ActiveTab::Library => {
-                state.library_cursor = state.library_cursor.saturating_sub(1);
-            }
-            _ => {
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if state.queue_focus || state.tab == ActiveTab::Queue {
                 state.queue_cursor = state.queue_cursor.saturating_sub(1);
+            } else {
+                match state.tab {
+                    ActiveTab::ForYou => {
+                        state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
+                    }
+                    ActiveTab::Browse => {
+                        state.browse_cursor = state.browse_cursor.saturating_sub(1);
+                    }
+                    ActiveTab::Library => {
+                        state.library_cursor = state.library_cursor.saturating_sub(1);
+                    }
+                    _ => {
+                        state.queue_cursor = state.queue_cursor.saturating_sub(1);
+                    }
+                }
             }
-        },
+        }
         KeyCode::Char('d') => {
             if let Some(item) = state.queue.get(state.queue_cursor) {
                 let id = item.item_id;
@@ -741,6 +938,29 @@ fn run_palette_action(
         "browse" => {
             state.tab = ActiveTab::Browse;
             state.browse_editing = true;
+        }
+        "view:now_playing" => {
+            state.tab = ActiveTab::NowPlaying;
+            state.queue_focus = false;
+        }
+        "view:for_you" => {
+            state.tab = ActiveTab::ForYou;
+            state.queue_focus = false;
+            if state.for_you_items.is_empty() {
+                state.for_you_loading = true;
+                spawn_for_you_refresh(paths, action_tx);
+            }
+        }
+        "view:lyrics" => {
+            state.tab = ActiveTab::Lyrics;
+            state.queue_focus = false;
+            spawn_lyrics_refresh(state, paths, action_tx);
+        }
+        "queue:toggle" => {
+            state.queue_rail_open = !state.queue_rail_open;
+        }
+        "art:toggle" => {
+            state.show_artwork = !state.show_artwork;
         }
         "theme:native" => {
             state.theme_kind = ThemeKind::Native;

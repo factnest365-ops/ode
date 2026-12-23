@@ -9,17 +9,21 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
+    NowPlaying,
     Queue,
     Lyrics,
+    ForYou,
     Browse,
     Library,
     Activity,
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 5] = [
+    pub const ALL: [ActiveTab; 7] = [
+        ActiveTab::NowPlaying,
         ActiveTab::Queue,
         ActiveTab::Lyrics,
+        ActiveTab::ForYou,
         ActiveTab::Browse,
         ActiveTab::Library,
         ActiveTab::Activity,
@@ -27,21 +31,25 @@ impl ActiveTab {
 
     pub fn index(self) -> usize {
         match self {
-            ActiveTab::Queue => 0,
-            ActiveTab::Lyrics => 1,
-            ActiveTab::Browse => 2,
-            ActiveTab::Library => 3,
-            ActiveTab::Activity => 4,
+            ActiveTab::NowPlaying => 0,
+            ActiveTab::Queue => 1,
+            ActiveTab::Lyrics => 2,
+            ActiveTab::ForYou => 3,
+            ActiveTab::Browse => 4,
+            ActiveTab::Library => 5,
+            ActiveTab::Activity => 6,
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            ActiveTab::Queue => "1 Queue",
-            ActiveTab::Lyrics => "2 Lyrics",
-            ActiveTab::Browse => "3 Browse",
-            ActiveTab::Library => "4 Library",
-            ActiveTab::Activity => "5 Activity",
+            ActiveTab::NowPlaying => "Now Playing",
+            ActiveTab::Queue => "Queue",
+            ActiveTab::Lyrics => "Lyrics",
+            ActiveTab::ForYou => "For You",
+            ActiveTab::Browse => "Browse",
+            ActiveTab::Library => "Library",
+            ActiveTab::Activity => "Activity",
         }
     }
 
@@ -90,6 +98,17 @@ pub struct LibraryEntry {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForYouItem {
+    pub track_id: String,
+    pub source: String,
+    pub input: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_secs: Option<i64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +201,31 @@ pub fn default_palette_actions() -> Vec<PaletteAction> {
             hint: "",
         },
         PaletteAction {
+            id: "view:now_playing",
+            label: "View: Now Playing",
+            hint: "1",
+        },
+        PaletteAction {
+            id: "view:for_you",
+            label: "View: For You",
+            hint: "F",
+        },
+        PaletteAction {
+            id: "view:lyrics",
+            label: "View: Lyrics",
+            hint: "L",
+        },
+        PaletteAction {
+            id: "queue:toggle",
+            label: "Queue: Toggle Rail / Drawer",
+            hint: "q",
+        },
+        PaletteAction {
+            id: "art:toggle",
+            label: "View: Toggle Album Artwork",
+            hint: "A",
+        },
+        PaletteAction {
             id: "repeat:cycle",
             label: "Queue: Cycle Repeat Mode",
             hint: "r",
@@ -193,7 +237,7 @@ pub fn default_palette_actions() -> Vec<PaletteAction> {
         },
         PaletteAction {
             id: "theme:bakelite",
-            label: "Theme: Bakelite (Dark Refined)",
+            label: "Theme: Studio Dark",
             hint: "",
         },
         PaletteAction {
@@ -246,6 +290,14 @@ pub struct UiState {
     pub browse_cursor: usize,
     pub library_items: Vec<LibraryEntry>,
     pub library_cursor: usize,
+    pub for_you_items: Vec<ForYouItem>,
+    pub for_you_cursor: usize,
+    pub for_you_loading: bool,
+    pub for_you_context: Option<String>,
+    pub queue_rail_open: bool,
+    pub queue_drawer_open: bool,
+    pub queue_focus: bool,
+    pub show_artwork: bool,
     pub audit_log: Vec<AuditLine>,
     pub pending_proposals: Vec<ProposalSummary>,
     pub inspect_proposal: bool,
@@ -275,7 +327,7 @@ impl Default for UiState {
             active_mood: None,
             active_radio_seed: None,
             rss_kb: None,
-            tab: ActiveTab::Queue,
+            tab: ActiveTab::NowPlaying,
             theme_kind: ThemeKind::Bakelite,
             synced_lyrics: Vec::new(),
             plain_lyrics: None,
@@ -285,6 +337,14 @@ impl Default for UiState {
             browse_cursor: 0,
             library_items: Vec::new(),
             library_cursor: 0,
+            for_you_items: Vec::new(),
+            for_you_cursor: 0,
+            for_you_loading: false,
+            for_you_context: None,
+            queue_rail_open: true,
+            queue_drawer_open: false,
+            queue_focus: false,
+            show_artwork: true,
             audit_log: Vec::new(),
             pending_proposals: Vec::new(),
             inspect_proposal: false,
@@ -449,6 +509,10 @@ impl UiState {
             }
         }
         Some(idx)
+    }
+
+    pub fn has_overlay(&self) -> bool {
+        self.inspect_proposal || self.palette_open || self.help_open || self.queue_drawer_open
     }
 
     pub fn filtered_palette(&self) -> Vec<PaletteAction> {

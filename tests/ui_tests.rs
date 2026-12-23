@@ -195,3 +195,77 @@ fn apply_status_clears_stale_fields_and_queue_syncs_shuffle() {
     assert!(s.shuffle);
     assert!(s.queue.is_empty());
 }
+
+#[test]
+fn studio_queue_rail_toggle_and_artwork_layout() {
+    use ode::ui::artwork_layout;
+    use ratatui::layout::Rect;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    s.queue_rail_open = true;
+
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render(f, &s, &theme)).unwrap();
+    let open_text = buffer_text(&term);
+    assert!(open_text.contains("q hide"), "expected open queue rail");
+    let art_open = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("hero art slot");
+    assert!(art_open.width >= 24 && art_open.height >= 12);
+
+    // Collapsing the rail hides `q hide` and expands the artwork hero slot.
+    s.queue_rail_open = false;
+    term.draw(|f| render(f, &s, &theme)).unwrap();
+    let closed_text = buffer_text(&term);
+    assert!(!closed_text.contains("q hide"), "expected collapsed rail");
+    let art_closed = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("expanded hero art");
+    assert!(art_closed.width >= art_open.width);
+
+    // Overlays and narrow screens suppress artwork emission.
+    s.palette_open = true;
+    assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_none());
+    s.palette_open = false;
+    assert!(artwork_layout(Rect::new(0, 0, 80, 24), &s).is_none());
+}
+
+#[test]
+fn for_you_view_renders_items_and_empty_state() {
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::ForYou;
+    s.for_you_context = Some("evening · local taste".into());
+
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render(f, &s, &theme)).unwrap();
+    assert!(buffer_text(&term).contains("Building your taste profile"));
+
+    s.for_you_items.push(ode::ui::state::ForYouItem {
+        track_id: "yt:abc".into(),
+        source: "yt".into(),
+        input: "abc".into(),
+        title: "Veridis Quo".into(),
+        artist: "Daft Punk".into(),
+        duration_secs: Some(345),
+        reason: "rediscovery".into(),
+    });
+    term.draw(|f| render(f, &s, &theme)).unwrap();
+    let txt = buffer_text(&term);
+    assert!(txt.contains("Veridis Quo"));
+    assert!(txt.contains("[rediscovery]"));
+}
+
+#[test]
+fn now_playing_removes_box_soup_and_keeps_clean_chrome() {
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render(f, &s, &theme)).unwrap();
+    let txt = buffer_text(&term);
+    // Studio layout uses zero box corners (┌ / ┐ / └ / ┘) on the main screen.
+    assert!(!txt.contains('┌'), "unexpected box corner in main layout");
+    assert!(!txt.contains('┘'), "unexpected box corner in main layout");
+    assert!(txt.contains("Get Lucky"));
+    assert!(txt.contains("ON AIR"));
+    assert!(txt.contains("Lyrics"));
+}

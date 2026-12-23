@@ -94,24 +94,33 @@ pub fn preferred_transmit_mode() -> TransmitMode {
     }
 }
 
-/// Ensure a compact `128px` PNG exists in the disk cache for `url` (~20–35 KB,
-/// sharp inside a 10×5 terminal cell slot and ~5× faster to transmit inline).
+/// Ensure a compact `128px` PNG exists in the disk cache for `url`.
 pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
+    ensure_art_png_sized(cache_root, url, 128)
+}
+
+/// Ensure a sized PNG (e.g. `256px` for hero art on wide Ghostty/Kitty screens)
+/// exists in the disk cache for `url`.
+pub fn ensure_art_png_sized(cache_root: &Path, url: &str, size_px: u16) -> Result<PathBuf, String> {
+    let size = size_px.clamp(64, 512);
     let cache = ArtworkCache::new(cache_root, DEFAULT_ART_CACHE_BYTES);
-    let png_path = cache.dir().join(format!("{}_128.png", stable_hash(url)));
+    let png_path = cache
+        .dir()
+        .join(format!("{}_{}.png", stable_hash(url), size));
     if png_path.is_file() {
         return Ok(png_path);
     }
     let raw_path = cache.fetch_or_get(url)?;
     #[cfg(target_os = "macos")]
     {
+        let size_s = size.to_string();
         let status = std::process::Command::new("/usr/bin/sips")
             .args([
                 "-s",
                 "format",
                 "png",
                 "-Z",
-                "128",
+                &size_s,
                 &raw_path.to_string_lossy(),
                 "--out",
                 &png_path.to_string_lossy(),
