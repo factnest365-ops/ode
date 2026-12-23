@@ -415,6 +415,51 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                             .collect();
                                     }
                                 }
+                                "playlist.show" => {
+                                    let id = d.get("id").and_then(Value::as_i64).unwrap_or(0);
+                                    let name = d
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Playlist")
+                                        .to_string();
+                                    let items = d
+                                        .get("items")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let tracks: Vec<state::PlaylistTrack> = items
+                                        .iter()
+                                        .filter_map(|t| {
+                                            let title = t.get("title")?.as_str()?.to_string();
+                                            let id = t.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                                            let artist = t.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
+                                            let input = t.get("canonical_url").and_then(Value::as_str)
+                                                .map(|s| s.to_string())
+                                                .filter(|s| !s.is_empty())
+                                                .or_else(|| t.get("input").and_then(Value::as_str).map(|s| s.to_string()))
+                                                .unwrap_or_else(|| if id.is_empty() { title.clone() } else { format!("https://music.youtube.com/watch?v={id}") });
+                                            Some(state::PlaylistTrack {
+                                                id,
+                                                title,
+                                                artist,
+                                                duration_secs: t.get("duration_secs").and_then(Value::as_i64),
+                                                input,
+                                            })
+                                        })
+                                        .collect();
+                                    state.active_playlist =
+                                        Some(state::ActivePlaylist { id, name, tracks });
+                                    state.active_playlist_cursor = 0;
+                                    state.tab = ActiveTab::Playlist;
+                                    state.queue_focus = false;
+                                }
+                                "playlist.create" => {
+                                    let name =
+                                        d.get("name").and_then(Value::as_str).unwrap_or("Playlist");
+                                    state.status_message =
+                                        Some(format!("Created playlist: {name}"));
+                                    spawn_playlists_refresh(paths, &action_tx);
+                                }
                                 "audit" => {
                                     if let Some(arr) = d.get("items").and_then(Value::as_array) {
                                         state.audit_log = arr
@@ -614,8 +659,47 @@ fn handle_mouse(
                     }
                 }
                 HitTarget::Playlist(pl_id) => {
-                    state.status_message = Some(format!("Selected playlist #{pl_id}"));
+                    state.status_message = Some(format!("Loading playlist #{pl_id}…"));
                     spawn_human_action(paths, action_tx, "playlist.show", json!({ "id": pl_id }));
+                }
+                HitTarget::NewPlaylist => {
+                    state.creating_playlist = true;
+                    state.new_playlist_name.clear();
+                }
+                HitTarget::PlaylistPlayAll => {
+                    if let Some(pl) = &state.active_playlist {
+                        if let Some(first) = pl.tracks.first() {
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "play",
+                                json!({ "input": first.input }),
+                            );
+                            for t in pl.tracks.iter().skip(1) {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "queue.add",
+                                    json!({ "input": t.input, "enqueue": "end" }),
+                                );
+                            }
+                            state.status_message = Some(format!("Playing: {}", pl.name));
+                        }
+                    }
+                }
+                HitTarget::PlaylistTrackRow(idx) => {
+                    if let Some(pl) = &state.active_playlist {
+                        if let Some(t) = pl.tracks.get(idx) {
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "play",
+                                json!({ "input": t.input }),
+                            );
+                            state.status_message = Some(format!("Loading: {}", t.title));
+                            state.active_playlist_cursor = idx;
+                        }
+                    }
                 }
                 HitTarget::RightTab(rt) => {
                     state.right_tab = rt;
@@ -774,6 +858,12 @@ fn handle_mouse(
                 && state.for_you_cursor + 1 < state.for_you_items.len()
             {
                 state.for_you_cursor += 1;
+            } else if state.tab == ActiveTab::Playlist {
+                if let Some(pl) = &state.active_playlist {
+                    if state.active_playlist_cursor + 1 < pl.tracks.len() {
+                        state.active_playlist_cursor += 1;
+                    }
+                }
             } else if state.tab == ActiveTab::Browse
                 && state.browse_cursor + 1 < state.browse_results.len()
             {
@@ -796,6 +886,8 @@ fn handle_mouse(
                 state.queue_cursor = state.queue_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::ForYou || state.tab == ActiveTab::NowPlaying {
                 state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
+            } else if state.tab == ActiveTab::Playlist {
+                state.active_playlist_cursor = state.active_playlist_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Browse {
                 state.browse_cursor = state.browse_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Library {
@@ -815,6 +907,41 @@ fn handle_key(
 ) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
+    }
+    if state.creating_playlist {
+        match key.code {
+            KeyCode::Esc => {
+                state.creating_playlist = false;
+                state.new_playlist_name.clear();
+            }
+            KeyCode::Enter => {
+                let name = state.new_playlist_name.trim().to_string();
+                if !name.is_empty() {
+                    spawn_human_action(
+                        paths,
+                        action_tx,
+                        "playlist.create",
+                        json!({ "name": name }),
+                    );
+                    state.status_message = Some(format!("Creating playlist: {name}"));
+                }
+                state.creating_playlist = false;
+                state.new_playlist_name.clear();
+            }
+            KeyCode::Backspace => {
+                state.new_playlist_name.pop();
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && state.new_playlist_name.chars().count() < 60 =>
+            {
+                state.new_playlist_name.push(c);
+            }
+            KeyCode::Char(_) => {}
+            _ => {}
+        }
+        return false;
     }
     if state.palette_open {
         match key.code {
@@ -997,6 +1124,10 @@ fn handle_key(
                 spawn_lyrics_refresh(state, paths, action_tx);
             }
         }
+        KeyCode::Char('P') => {
+            state.creating_playlist = true;
+            state.new_playlist_name.clear();
+        }
         KeyCode::Char('3') => {
             state.tab = ActiveTab::Lyrics;
             state.queue_focus = false;
@@ -1074,6 +1205,19 @@ fn handle_key(
                 }
             } else {
                 match state.tab {
+                    ActiveTab::Playlist => {
+                        if let Some(pl) = &state.active_playlist {
+                            if let Some(t) = pl.tracks.get(state.active_playlist_cursor) {
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "play",
+                                    json!({ "input": t.input }),
+                                );
+                                state.status_message = Some(format!("Loading: {}", t.title));
+                            }
+                        }
+                    }
                     ActiveTab::ForYou => {
                         if let Some(item) = state.for_you_items.get(state.for_you_cursor).cloned() {
                             spawn_human_action(
@@ -1141,6 +1285,19 @@ fn handle_key(
                 state.status_message = Some(format!("Queued next: {}", item.title));
             }
         }
+        KeyCode::Char('a') if state.tab == ActiveTab::Playlist => {
+            if let Some(pl) = &state.active_playlist {
+                if let Some(item) = pl.tracks.get(state.active_playlist_cursor) {
+                    spawn_human_action(
+                        paths,
+                        action_tx,
+                        "queue.add",
+                        json!({ "input": item.input, "next": true }),
+                    );
+                    state.status_message = Some(format!("Queued next: {}", item.title));
+                }
+            }
+        }
         KeyCode::Char('J') => {
             if (state.queue_focus || state.tab == ActiveTab::Queue)
                 && state.queue_cursor + 1 < state.queue.len()
@@ -1178,6 +1335,13 @@ fn handle_key(
                 }
             } else {
                 match state.tab {
+                    ActiveTab::Playlist => {
+                        if let Some(pl) = &state.active_playlist {
+                            if state.active_playlist_cursor + 1 < pl.tracks.len() {
+                                state.active_playlist_cursor += 1;
+                            }
+                        }
+                    }
                     ActiveTab::ForYou => {
                         if state.for_you_cursor + 1 < state.for_you_items.len() {
                             state.for_you_cursor += 1;
@@ -1206,6 +1370,10 @@ fn handle_key(
                 state.queue_cursor = state.queue_cursor.saturating_sub(1);
             } else {
                 match state.tab {
+                    ActiveTab::Playlist => {
+                        state.active_playlist_cursor =
+                            state.active_playlist_cursor.saturating_sub(1);
+                    }
                     ActiveTab::ForYou => {
                         state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
                     }

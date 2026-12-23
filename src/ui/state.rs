@@ -16,10 +16,11 @@ pub enum ActiveTab {
     Browse,
     Library,
     Activity,
+    Playlist,
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 7] = [
+    pub const ALL: [ActiveTab; 8] = [
         ActiveTab::NowPlaying,
         ActiveTab::Queue,
         ActiveTab::Lyrics,
@@ -27,6 +28,7 @@ impl ActiveTab {
         ActiveTab::Browse,
         ActiveTab::Library,
         ActiveTab::Activity,
+        ActiveTab::Playlist,
     ];
 
     pub fn index(self) -> usize {
@@ -38,6 +40,7 @@ impl ActiveTab {
             ActiveTab::Browse => 4,
             ActiveTab::Library => 5,
             ActiveTab::Activity => 6,
+            ActiveTab::Playlist => 7,
         }
     }
 
@@ -50,6 +53,7 @@ impl ActiveTab {
             ActiveTab::Browse => "Search",
             ActiveTab::Library => "Library",
             ActiveTab::Activity => "Activity",
+            ActiveTab::Playlist => "Playlist",
         }
     }
 
@@ -111,6 +115,22 @@ pub struct PlaylistSummary {
     pub id: i64,
     pub name: String,
     pub item_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaylistTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_secs: Option<i64>,
+    pub input: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivePlaylist {
+    pub id: i64,
+    pub name: String,
+    pub tracks: Vec<PlaylistTrack>,
 }
 
 pub const MOOD_CHIPS: [&str; 6] = [
@@ -314,6 +334,7 @@ pub struct UiState {
     pub normalize: bool,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    pub liked_current: bool,
     pub active_mood: Option<String>,
     pub active_radio_seed: Option<String>,
     pub rss_kb: Option<u64>,
@@ -333,6 +354,10 @@ pub struct UiState {
     pub for_you_context: Option<String>,
     pub sidebar_open: bool,
     pub sidebar_playlists: Vec<PlaylistSummary>,
+    pub active_playlist: Option<ActivePlaylist>,
+    pub active_playlist_cursor: usize,
+    pub creating_playlist: bool,
+    pub new_playlist_name: String,
     pub right_tab: RightTab,
     pub active_mood_chip: usize,
     pub queue_rail_open: bool,
@@ -365,6 +390,7 @@ impl Default for UiState {
             normalize: true,
             shuffle: false,
             repeat: RepeatMode::Off,
+            liked_current: false,
             active_mood: None,
             active_radio_seed: None,
             rss_kb: None,
@@ -384,6 +410,10 @@ impl Default for UiState {
             for_you_context: None,
             sidebar_open: true,
             sidebar_playlists: Vec::new(),
+            active_playlist: None,
+            active_playlist_cursor: 0,
+            creating_playlist: false,
+            new_playlist_name: String::new(),
             right_tab: RightTab::UpNext,
             active_mood_chip: 0,
             queue_rail_open: true,
