@@ -79,6 +79,25 @@ fn hero_art_rect(main: Rect, wide: bool) -> Option<Rect> {
     Some(Rect::new(main.x + 2, main.y + 2, cols, rows))
 }
 
+/// Hit-test top-bar navigation tabs in wide mode (`row == 0`).
+pub fn top_bar_tab_at(area: Rect, state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
+    if row != 0 || !is_wide_layout(area) {
+        return None;
+    }
+    // Matches `render_top_bar`: " " (1) + "Ode" (3) + "   " (3) = 7
+    let mut x: u16 = 7;
+    for tab in ActiveTab::ALL {
+        let dot_w: u16 = if state.tab == tab { 1 } else { 0 };
+        let label_w = tab.title().chars().count() as u16 + 1; // trailing space
+        let end = x + dot_w + label_w;
+        if col >= x && col < end {
+            return Some(tab);
+        }
+        x = end + 1; // separator space
+    }
+    None
+}
+
 /// Exact progress bar rect on `NowPlaying` so mouse click-to-seek matches rendering.
 pub fn progress_bar_rect(area: Rect, state: &UiState) -> Option<Rect> {
     if state.tab != ActiveTab::NowPlaying || state.has_overlay() {

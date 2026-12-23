@@ -532,6 +532,22 @@ fn handle_mouse(
                     }
                 }
             }
+            // Click top-bar tab to switch views directly in wide mode.
+            if let Some(tab) = views::top_bar_tab_at(area, state, mouse.column, mouse.row) {
+                state.tab = tab;
+                state.queue_focus = tab == ActiveTab::Queue;
+                match tab {
+                    ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
+                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                        state.for_you_loading = true;
+                        spawn_for_you_refresh(paths, action_tx);
+                    }
+                    ActiveTab::Library => spawn_library_refresh(paths, action_tx),
+                    ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
+                    _ => {}
+                }
+                return;
+            }
             // Click top-right Queue affordance to toggle rail/drawer.
             if mouse.row == 0 && mouse.column >= area.width.saturating_sub(10) {
                 if wide {

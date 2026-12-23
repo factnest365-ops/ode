@@ -283,3 +283,27 @@ fn progress_bar_rect_tracks_now_playing_and_hides_on_overlay() {
     s.palette_open = true;
     assert!(progress_bar_rect(Rect::new(0, 0, 120, 40), &s).is_none());
 }
+
+#[test]
+fn top_bar_tab_hit_test_and_extreme_sizes_never_panic() {
+    use ode::ui::views::top_bar_tab_at;
+    use ratatui::layout::Rect;
+
+    let mut s = sample_state();
+    s.tab = ActiveTab::NowPlaying;
+    assert_eq!(
+        top_bar_tab_at(Rect::new(0, 0, 120, 40), &s, 8, 0),
+        Some(ActiveTab::NowPlaying)
+    );
+    assert!(top_bar_tab_at(Rect::new(0, 0, 80, 24), &s, 8, 0).is_none());
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    for (w, h) in [(30, 10), (40, 12), (60, 18), (80, 24), (240, 70)] {
+        for tab in ActiveTab::ALL {
+            let mut st = sample_state();
+            st.tab = tab;
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, &st, &theme)).unwrap();
+        }
+    }
+}

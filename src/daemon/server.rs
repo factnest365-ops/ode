@@ -60,11 +60,11 @@ impl Hub {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        let mut subs = self.subs.lock().unwrap();
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
         subs.retain(|_, tx| tx.send(line.clone()).is_ok());
     }
     fn subscriber_count(&self) -> usize {
-        self.subs.lock().unwrap().len()
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -1310,7 +1310,43 @@ impl Reducer {
                 });
                 match idx {
                     Some(i) => {
-                        self.finish_history(0.0, true);
+                        let target_track = self.app.queue.get(i).map(|q| q.track.clone());
+                        let is_replay = self
+                            .app
+                            .current_item()
+                            .zip(target_track.as_ref())
+                            .map(|(cur, tgt)| {
+                                cur.track.id == tgt.id && self.current_position() > 15.0
+                            })
+                            .unwrap_or(false);
+                        if is_replay {
+                            if let Some(t) = target_track {
+                                let _ = crate::taste::record_event(
+                                    self.db.conn(),
+                                    &crate::taste::TasteEvent {
+                                        track_id: t.id,
+                                        artist: t.artist,
+                                        album: t.album,
+                                        signal: crate::taste::SignalKind::Replay,
+                                        completion_ratio: Some(completion_ratio(
+                                            self.current_position(),
+                                            self.app.current_duration(),
+                                        )),
+                                        dwell_secs: Some(self.current_position()),
+                                        mood_tag: self.active_mood.clone(),
+                                        session_id: None,
+                                        ts: crate::types::now_unix(),
+                                    },
+                                );
+                            }
+                        } else {
+                            let ratio = completion_ratio(
+                                self.current_position(),
+                                self.app.current_duration(),
+                            );
+                            let skipped = ratio < 0.80;
+                            self.finish_history(ratio, skipped);
+                        }
                         let max = self.app.queue.len().max(1);
                         self.begin_load_at(i, 0.0, 0, max, Some(reply), true);
                         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
@@ -2870,6 +2906,22 @@ fn touch(activity: &Arc<AtomicU64>) {
     activity.store(now_millis(), Ordering::Relaxed);
 }
 
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap matching HTTP API
+
+fn read_ipc_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let mut buf = Vec::new();
+    let mut limited = std::io::Read::take(reader, (max_bytes + 1) as u64);
+    match limited.read_until(b'\n', &mut buf) {
+        Ok(0) => Err("eof"),
+        Ok(_) if buf.len() > max_bytes => Err("line_too_large"),
+        Ok(_) => String::from_utf8(buf).map_err(|_| "invalid_utf8"),
+        Err(_) => Err("io_error"),
+    }
+}
+
 fn handle_conn(
     stream: UnixStream,
     req_tx: Sender<Msg>,
@@ -2888,11 +2940,26 @@ fn handle_conn(
     };
     let mut reader = BufReader::new(read_half);
     let mut writer = BufWriter::new(stream);
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
+    let line = match read_ipc_line_bounded(&mut reader, MAX_IPC_LINE_BYTES) {
+        Ok(s) => s,
+        Err("line_too_large") => {
+            let resp = err(
+                "invalid_argument",
+                "request line exceeds 1 MiB limit",
+                false,
+            );
+            let _ = writeln!(writer, "{resp}");
+            let _ = writer.flush();
+            return;
+        }
+        Err("invalid_utf8") => {
+            let resp = err("invalid_argument", "request must be valid UTF-8", false);
+            let _ = writeln!(writer, "{resp}");
+            let _ = writer.flush();
+            return;
+        }
+        Err(_) => return,
+    };
     touch(&activity);
     let req: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
@@ -2911,13 +2978,18 @@ fn handle_conn(
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
     if method == "events.subscribe" {
-        let id = hub.next_id.load(Ordering::Relaxed);
-        hub.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel::<String>();
-        hub.subs.lock().unwrap().insert(id, tx);
+        hub.subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
         let resp = ok(json!({"subscribed": true}));
         if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
-            hub.subs.lock().unwrap().remove(&id);
+            hub.subs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             return;
         }
         loop {
@@ -2936,7 +3008,10 @@ fn handle_conn(
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        hub.subs.lock().unwrap().remove(&id);
+        hub.subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         return;
     }
 
@@ -3085,7 +3160,11 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             let ev_fn: crate::daemon::http::EventSubFn = Arc::new(move || {
                 let id = ev_hub.next_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = channel();
-                ev_hub.subs.lock().unwrap().insert(id, tx);
+                ev_hub
+                    .subs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, tx);
                 rx
             });
             crate::daemon::http::start_http_server(port, tok, rpc_fn, ev_fn).ok()
@@ -3303,5 +3382,19 @@ mod tests {
         drop(rx1);
         hub.broadcast("{\"event\":\"ping\"}".to_string());
         assert_eq!(hub.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn ipc_bounded_line_rejects_oversized_and_allows_valid() {
+        let ok_data = b"{\"method\":\"status\"}\n";
+        let mut cursor = std::io::Cursor::new(&ok_data[..]);
+        assert!(read_ipc_line_bounded(&mut cursor, 64).is_ok());
+
+        let big_data = [b'a'; 128];
+        let mut big_cursor = std::io::Cursor::new(&big_data[..]);
+        assert_eq!(
+            read_ipc_line_bounded(&mut big_cursor, 64),
+            Err("line_too_large")
+        );
     }
 }
