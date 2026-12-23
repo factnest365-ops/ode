@@ -262,6 +262,7 @@ struct Reducer {
     yt: crate::ytmusic::InnerTubeClient,
     active_radio_seed: Option<String>,
     active_mood: Option<String>,
+    taste_session_id: Option<i64>,
     np_tx: NowPlayingSender,
     req_tx: Sender<Msg>,
     enrich_in_flight: Vec<String>,
@@ -393,10 +394,12 @@ impl Reducer {
                 completion_ratio: Some(clamped),
                 dwell_secs: Some(pos),
                 mood_tag: self.active_mood.clone(),
-                session_id: None,
+                session_id: self.taste_session_id,
                 ts: crate::types::now_unix(),
             };
-            let _ = crate::taste::record_event(self.db.conn(), &ev);
+            if let Ok(outcome) = crate::taste::record_event(self.db.conn(), &ev) {
+                self.taste_session_id = Some(outcome.session_id);
+            }
         }
     }
 
@@ -978,18 +981,30 @@ impl Reducer {
         let canonical = item.track.source_url.clone();
         let vid = item.track.source_id.clone();
         let next_item_id = item.item_id;
+        let paths_pf = self.paths.clone();
         std::thread::Builder::new()
             .name("ode-prefetch".to_string())
             .spawn(move || {
-                let out = resolve_stream_url(&canonical)
-                    .ok()
-                    .map(|source| PrefetchDone {
+                let out = match resolve_stream_url(&canonical) {
+                    Ok(source) => Some(PrefetchDone {
                         for_item_id: cur_id,
                         next_item_id,
                         video_id: vid,
                         source,
                         duration: dur,
-                    });
+                    }),
+                    Err(e) => {
+                        crate::config::append_log(
+                            &paths_pf,
+                            &format!(
+                                "prefetch_failed item={next_item_id} track={vid} code={} msg={}",
+                                e.code(),
+                                e.message()
+                            ),
+                        );
+                        None
+                    }
+                };
                 let _ = tx.send(out);
             })
             .ok();
@@ -2295,19 +2310,21 @@ impl Reducer {
                         false,
                     );
                 };
+                let ratio = completion_ratio(self.current_position(), self.app.current_duration());
                 let ev = crate::taste::TasteEvent {
                     track_id: track.id.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
                     signal,
-                    completion_ratio: Some(if is_like { 1.0 } else { 0.0 }),
+                    completion_ratio: Some(ratio),
                     dwell_secs: Some(self.current_position()),
                     mood_tag: self.active_mood.clone(),
-                    session_id: None,
+                    session_id: self.taste_session_id,
                     ts: crate::types::now_unix(),
                 };
                 match crate::taste::record_event(self.db.conn(), &ev) {
                     Ok(outcome) => {
+                        self.taste_session_id = Some(outcome.session_id);
                         let skip_now = !is_like
                             && params
                                 .get("skip")
@@ -3330,6 +3347,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             yt,
             active_radio_seed: None,
             active_mood: None,
+            taste_session_id: None,
             np_tx,
             req_tx: reducer_req_tx,
             enrich_in_flight: Vec::new(),
@@ -3443,12 +3461,19 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     duration_secs,
                     cover_url,
                 } => {
+                    // Use bounded local 128px cached PNG when available to avoid ~13 MB
+                    // reclaimable remote Image IO inside macOS Now Playing.
+                    let local_cover = cover_url.as_deref().and_then(|url| {
+                        crate::ui::kitty_art::ensure_art_png_sized(&paths.cache_dir, url, 128)
+                            .ok()
+                            .map(|p| format!("file://{}", p.to_string_lossy()))
+                    });
                     now_playing.update_metadata(
                         &title,
                         artist.as_deref(),
                         album.as_deref(),
                         duration_secs,
-                        cover_url.as_deref(),
+                        local_cover.as_deref().or(cover_url.as_deref()),
                     );
                 }
                 NowPlayingUpdate::Playback { playing, pos_secs } => {
