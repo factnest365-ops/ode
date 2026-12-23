@@ -758,6 +758,12 @@ impl Reducer {
         }));
         match self.app.on_playback_error() {
             ErrorAction::RetryOnce => {
+                // Evict stale/403 signed URL so the retry resolves a fresh stream.
+                if let Some(cur) = self.app.current_item() {
+                    if !cur.track.is_local() {
+                        self.yt.invalidate_stream_url(&cur.track.source_id);
+                    }
+                }
                 let idx = self.app.current_index();
                 let pos = self.app.position_secs;
                 if let Some(idx) = idx {
@@ -765,7 +771,14 @@ impl Reducer {
                     self.begin_load_at_inner(idx, pos, 0, max, None, true, true);
                 }
             }
-            ErrorAction::Skip => self.skip_after_error(),
+            ErrorAction::Skip => {
+                if let Some(cur) = self.app.current_item() {
+                    if !cur.track.is_local() {
+                        self.yt.invalidate_stream_url(&cur.track.source_id);
+                    }
+                }
+                self.skip_after_error();
+            }
         }
     }
 
@@ -916,9 +929,6 @@ impl Reducer {
 
         if self.app.state == PlayState::Playing {
             self.app.position_secs = self.backend.position_secs();
-            if self.app.position_secs > 1.0 {
-                self.app.current_retried = false;
-            }
             if self.backend.take_promotion() {
                 self.finish_history(1.0, false);
                 let next_id = self
