@@ -1,9 +1,9 @@
-use deck::types::{PlayState, QueueItem, Track};
-use deck::ui::state::{
+use ode::types::{PlayState, QueueItem, Track};
+use ode::ui::state::{
     format_duration, fuzzy_matches, parse_lrc, ActiveTab, AuditLine, BrowseResult, LibraryEntry,
     ProposalSummary,
 };
-use deck::ui::{render, ColorMode, Theme, ThemeKind, UiState};
+use ode::ui::{render, ColorMode, Theme, ThemeKind, UiState};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::json;
@@ -144,7 +144,7 @@ fn helpers_and_event_reducer_work() {
 
 #[test]
 fn ui_action_params_match_daemon_contract() {
-    use deck::ui::build_action_params;
+    use ode::ui::build_action_params;
     let (m, p) = build_action_params("seek:back").unwrap();
     assert_eq!(m, "seek");
     assert_eq!(p["delta"], -10.0);

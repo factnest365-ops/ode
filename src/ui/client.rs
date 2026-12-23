@@ -27,7 +27,7 @@ impl SocketClient {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let mut stream = UnixStream::connect(self.paths.socket_path())
-            .map_err(|e| format!("cannot connect to deckd socket: {e}"))?;
+            .map_err(|e| format!("cannot connect to oded socket: {e}"))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let req = json!({ "method": method, "params": params });
@@ -58,7 +58,7 @@ impl SocketClient {
         let (tx, rx) = channel();
         let sock = self.paths.socket_path();
         std::thread::Builder::new()
-            .name("deck-ui-events".to_string())
+            .name("ode-ui-events".to_string())
             .spawn(move || {
                 let mut stream = match UnixStream::connect(&sock) {
                     Ok(s) => s,

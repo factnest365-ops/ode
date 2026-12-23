@@ -203,7 +203,7 @@ impl Db {
     }
 
     /// Replace queue_items wholesale and persist queue_state. Cheap for the
-    /// bounded (hundreds of items) queues deck holds.
+    /// bounded (hundreds of items) queues ode holds.
     pub fn save_queue(&self, state: &AppState) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for item in &state.queue {

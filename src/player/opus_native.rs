@@ -22,7 +22,7 @@ const MAX_RANGE_RETRIES: usize = 3;
 
 /// True when this source + settings can run on the zero-subprocess Rust Opus path.
 pub fn is_native_opus_candidate(source: &str, settings: &AudioSettings) -> bool {
-    if std::env::var("DECK_NO_NATIVE_OPUS")
+    if std::env::var("ODE_NO_NATIVE_OPUS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
     {
@@ -349,7 +349,7 @@ pub fn spawn_native_opus(
     let target_start_ns = (start_pos_secs * 1_000_000_000.0) as u64;
 
     std::thread::Builder::new()
-        .name("deck-opus-dec".to_string())
+        .name("ode-opus-dec".to_string())
         .spawn(move || {
             let mut frame = Frame::default();
             let mut decode_buf = vec![0.0f32; MAX_OPUS_FRAME_SAMPLES * channels];

@@ -157,7 +157,7 @@ fn render_transmitter(frame: &mut Frame, area: Rect, state: &UiState, theme: &Th
         }
         None => (
             "No track loaded — press / to search or Space to resume".to_string(),
-            "idle · deckd ready".to_string(),
+            "idle · oded ready".to_string(),
             "-",
         ),
     };
@@ -428,7 +428,7 @@ fn render_library(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme)
         .style(Style::default().bg(theme.bg_panel).fg(theme.fg));
     if state.library_items.is_empty() {
         frame.render_widget(
-            Paragraph::new("No cached items yet. Run `deck yt sync` or create local playlists.")
+            Paragraph::new("No cached items yet. Run `ode yt sync` or create local playlists.")
                 .block(block)
                 .style(Style::default().fg(theme.fg_muted)),
             area,

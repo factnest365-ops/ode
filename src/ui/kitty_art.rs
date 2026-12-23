@@ -76,9 +76,9 @@ pub fn supports_kitty_graphics() -> bool {
 }
 
 /// Pick the safest, lowest-overhead transmission mode for the current host.
-/// Overridable via `DECK_ART_TRANSMIT=file|inline`.
+/// Overridable via `ODE_ART_TRANSMIT=file|inline`.
 pub fn preferred_transmit_mode() -> TransmitMode {
-    if let Ok(ov) = std::env::var("DECK_ART_TRANSMIT") {
+    if let Ok(ov) = std::env::var("ODE_ART_TRANSMIT") {
         match ov.trim().to_ascii_lowercase().as_str() {
             "file" | "f" => return TransmitMode::LocalFile,
             "inline" | "direct" | "d" => return TransmitMode::DirectInline,

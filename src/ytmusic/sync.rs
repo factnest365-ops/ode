@@ -1,7 +1,7 @@
 //! Rate-limited read-only YouTube Music account sync -> SQLite `yt_sync_cache`.
 //!
 //! Agents browse local SQLite rows with zero network load unless `--refresh`
-//! or `deck yt sync` is explicitly requested.
+//! or `ode yt sync` is explicitly requested.
 
 use crate::types::{now_unix, Track};
 use crate::ytmusic::parse::{LyricsResult, SearchItem};

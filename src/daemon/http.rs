@@ -8,13 +8,16 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_LINE_BYTES: usize = 8192;
+pub const MAX_HEADERS: usize = 64;
+pub const MAX_CONNS: usize = 32;
 
 pub type RpcHandler = Arc<dyn Fn(&str, Value) -> Value + Send + Sync + 'static>;
 pub type EventSubFn = Arc<dyn Fn() -> Receiver<String> + Send + Sync + 'static>;
@@ -62,11 +65,24 @@ pub fn load_or_create_token(path: &Path) -> Result<String, String> {
         crate::safety::SafetyGate::generate_token(),
         crate::safety::SafetyGate::generate_token()
     );
-    std::fs::write(path, format!("{token}\n")).map_err(|e| format!("write api token: {e}"))?;
+    let payload = format!("{token}\n");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("write api token: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("write api token: {e}"))?;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, payload).map_err(|e| format!("write api token: {e}"))?;
     }
     Ok(token)
 }
@@ -100,22 +116,37 @@ pub fn start_http_server(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
     let token = Arc::new(bearer_token);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let join = std::thread::Builder::new()
-        .name("deck-http".to_string())
+        .name("ode-http".to_string())
         .spawn(move || {
             for incoming in listener.incoming() {
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                let Ok(stream) = incoming else {
+                let Ok(mut stream) = incoming else {
                     continue;
+                };
+                if !try_acquire_conn(&active_conns, MAX_CONNS) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    write_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({"ok":false,"error":{"code":"busy","message":"too many concurrent connections","retryable":true}}),
+                    );
+                    continue;
+                }
+                let guard = ConnGuard {
+                    active: active_conns.clone(),
                 };
                 let rpc = rpc.clone();
                 let sub = subscribe_events.clone();
                 let tok = token.clone();
                 let stop_conn = stop_bg.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     handle_conn(stream, &tok, rpc, sub, stop_conn);
                 });
             }
@@ -127,6 +158,60 @@ pub fn start_http_server(
         stop,
         join: Some(join),
     })
+}
+
+struct ConnGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(active: &AtomicUsize, limit: usize) -> bool {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+enum ReadLineResult {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> ReadLineResult {
+    let mut buf = Vec::new();
+    let n = match reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+    {
+        Ok(n) => n,
+        Err(_) => return ReadLineResult::Eof,
+    };
+    if n == 0 {
+        return ReadLineResult::Eof;
+    }
+    if buf.len() > max_bytes {
+        return ReadLineResult::TooLong;
+    }
+    ReadLineResult::Line(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_strict_content_length(val: &str) -> Result<usize, ()> {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    val.parse::<usize>().map_err(|_| ())
 }
 
 fn handle_conn(
@@ -143,10 +228,19 @@ fn handle_conn(
     };
     let mut reader = BufReader::new(stream);
 
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
-    }
+    let req_line = match read_line_bounded(&mut reader, MAX_LINE_BYTES) {
+        ReadLineResult::Eof => return,
+        ReadLineResult::TooLong => {
+            write_json(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                &json!({"ok":false,"error":{"code":"header_too_large","message":"request line exceeds limit","retryable":false}}),
+            );
+            return;
+        }
+        ReadLineResult::Line(s) => s,
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         write_json(
@@ -161,12 +255,34 @@ fn handle_conn(
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut auth_header: Option<String> = None;
-    let mut content_length: usize = 0;
+    let mut content_length: Option<usize> = None;
+    let mut header_count: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).unwrap_or(0);
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = match read_line_bounded(&mut reader, MAX_LINE_BYTES) {
+            ReadLineResult::Eof => break,
+            ReadLineResult::TooLong => {
+                write_json(
+                    &mut writer,
+                    431,
+                    "Request Header Fields Too Large",
+                    &json!({"ok":false,"error":{"code":"header_too_large","message":"header line exceeds limit","retryable":false}}),
+                );
+                return;
+            }
+            ReadLineResult::Line(s) => s,
+        };
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            write_json(
+                &mut writer,
+                431,
+                "Request Header Fields Too Large",
+                &json!({"ok":false,"error":{"code":"header_too_large","message":"too many headers","retryable":false}}),
+            );
+            return;
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -174,10 +290,39 @@ fn handle_conn(
             if key == "authorization" {
                 auth_header = Some(val.to_string());
             } else if key == "content-length" {
-                content_length = val.parse::<usize>().unwrap_or(0);
+                if content_length.is_some() {
+                    write_json(
+                        &mut writer,
+                        400,
+                        "Bad Request",
+                        &json!({"ok":false,"error":{"code":"invalid_request","message":"duplicate Content-Length header","retryable":false}}),
+                    );
+                    return;
+                }
+                match parse_strict_content_length(val) {
+                    Ok(n) => content_length = Some(n),
+                    Err(()) => {
+                        write_json(
+                            &mut writer,
+                            400,
+                            "Bad Request",
+                            &json!({"ok":false,"error":{"code":"invalid_request","message":"invalid Content-Length header","retryable":false}}),
+                        );
+                        return;
+                    }
+                }
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                write_json(
+                    &mut writer,
+                    400,
+                    "Bad Request",
+                    &json!({"ok":false,"error":{"code":"invalid_request","message":"Transfer-Encoding: chunked is not supported","retryable":false}}),
+                );
+                return;
             }
         }
     }
+    let content_length = content_length.unwrap_or(0);
 
     let provided = auth_header.as_deref().and_then(|h| {
         h.strip_prefix("Bearer ")
@@ -297,4 +442,117 @@ fn write_json(writer: &mut TcpStream, status: u16, reason: &str, body: &Value) {
     let _ = writer.write_all(header.as_bytes());
     let _ = writer.write_all(payload);
     let _ = writer.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start_test_server() -> (HttpServerHandle, String) {
+        let token = "test-bearer-token-123".to_string();
+        let rpc: RpcHandler = Arc::new(|m, _p| json!({"ok":true,"data":{"method":m}}));
+        let sub: EventSubFn = Arc::new(|| {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            rx
+        });
+        let srv = start_http_server(0, token.clone(), rpc, sub).unwrap();
+        (srv, token)
+    }
+
+    fn send_raw(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let _ = s.flush();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn rejects_invalid_duplicate_and_chunked_headers() {
+        let (srv, tok) = start_test_server();
+        let addr = srv.addr();
+
+        for cl in ["abc", "-5", "+10", "999999999999999999999999999999"] {
+            let resp = send_raw(
+                addr,
+                &format!("POST /rpc HTTP/1.1\r\nAuthorization: Bearer {tok}\r\nContent-Length: {cl}\r\n\r\n"),
+            );
+            assert!(resp.starts_with("HTTP/1.1 400 "), "cl={cl} got: {resp}");
+            assert!(resp.contains("invalid_request"), "cl={cl} got: {resp}");
+        }
+
+        let dup = send_raw(
+            addr,
+            &format!("POST /rpc HTTP/1.1\r\nAuthorization: Bearer {tok}\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"),
+        );
+        assert!(dup.starts_with("HTTP/1.1 400 "), "dup got: {dup}");
+        assert!(dup.contains("duplicate Content-Length"), "dup got: {dup}");
+
+        let chunked = send_raw(
+            addr,
+            &format!("POST /rpc HTTP/1.1\r\nAuthorization: Bearer {tok}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        );
+        assert!(
+            chunked.starts_with("HTTP/1.1 400 "),
+            "chunked got: {chunked}"
+        );
+        assert!(chunked.contains("chunked"), "chunked got: {chunked}");
+    }
+
+    #[test]
+    fn rejects_oversized_lines_and_too_many_headers() {
+        let (srv, tok) = start_test_server();
+        let addr = srv.addr();
+
+        let long_path = "a".repeat(MAX_LINE_BYTES + 10);
+        let resp_line = send_raw(addr, &format!("GET /{long_path} HTTP/1.1\r\n\r\n"));
+        assert!(resp_line.starts_with("HTTP/1.1 431 "), "got: {resp_line}");
+
+        let long_val = "x".repeat(MAX_LINE_BYTES + 10);
+        let resp_hdr = send_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nAuthorization: Bearer {tok}\r\nX-Big: {long_val}\r\n\r\n"
+            ),
+        );
+        assert!(resp_hdr.starts_with("HTTP/1.1 431 "), "got: {resp_hdr}");
+
+        let mut many = format!("GET /health HTTP/1.1\r\nAuthorization: Bearer {tok}\r\n");
+        for i in 0..=MAX_HEADERS {
+            many.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        many.push_str("\r\n");
+        let resp_many = send_raw(addr, &many);
+        assert!(resp_many.starts_with("HTTP/1.1 431 "), "got: {resp_many}");
+    }
+
+    #[test]
+    fn conn_limit_enforces_cap() {
+        let active = AtomicUsize::new(0);
+        assert!(try_acquire_conn(&active, 2));
+        assert!(try_acquire_conn(&active, 2));
+        assert!(!try_acquire_conn(&active, 2));
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(ConnGuard {
+            active: Arc::new(AtomicUsize::new(1)),
+        });
+        active.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_conn(&active, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_created_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ode-http-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("token");
+        let tok = load_or_create_token(&path).unwrap();
+        assert!(!tok.is_empty());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

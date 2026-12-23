@@ -12,6 +12,24 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Returns true if an error message looks like a transient network/TLS failure.
+pub fn is_transient_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "tlsv1 alert",
+        "sslerror",
+        "ssl:",
+        "connection reset",
+        "timed out",
+        "temporary failure",
+        "network is unreachable",
+        "eof occurred",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 #[derive(Debug, Clone)]
 pub enum ResolveError {
@@ -33,7 +51,11 @@ impl ResolveError {
         }
     }
     pub fn retryable(&self) -> bool {
-        matches!(self, ResolveError::Timeout)
+        match self {
+            ResolveError::Timeout => true,
+            ResolveError::Failed(msg) => is_transient_error(msg),
+            _ => false,
+        }
     }
     pub fn message(&self) -> String {
         match self {
@@ -270,13 +292,28 @@ fn resolve_stream_url_with(
         ResolveError::MissingBinary("yt-dlp binary not found on PATH".to_string())
     })?;
 
-    // Primary fast path, then one retry without --no-js-runtimes.
+    // Primary fast path, then one retry without --no-js-runtimes, plus one
+    // extra retry with backoff if both attempts failed on a transient error.
     let mut last_err: Option<ResolveError> = None;
-    for no_js in [true, false] {
+    let mut all_transient = true;
+    let mut attempt_idx = 0usize;
+    let schedule = [true, false];
+    loop {
+        let no_js = if attempt_idx < schedule.len() {
+            schedule[attempt_idx]
+        } else if all_transient && attempt_idx == schedule.len() {
+            false
+        } else {
+            break;
+        };
+        if last_err.as_ref().is_some_and(ResolveError::retryable) {
+            std::thread::sleep(TRANSIENT_RETRY_BACKOFF);
+        }
         let args = ytdlp_args(canonical, no_js);
         let outcome = run_attempt(&binary, &args);
         if outcome.timed_out {
             last_err = Some(ResolveError::Timeout);
+            attempt_idx += 1;
             continue;
         }
         if let Some(classified) = classify(&outcome.stderr) {
@@ -294,10 +331,15 @@ fn resolve_stream_url_with(
                 return Ok(lines[0].to_string());
             }
         }
-        last_err = Some(ResolveError::Failed(format!(
+        let err = ResolveError::Failed(format!(
             "yt-dlp failed: {}",
             crate::redact::redact(outcome.stderr.trim())
-        )));
+        ));
+        if !err.retryable() {
+            all_transient = false;
+        }
+        last_err = Some(err);
+        attempt_idx += 1;
     }
     Err(last_err.unwrap_or_else(|| ResolveError::Failed("yt-dlp failed".to_string())))
 }
@@ -395,5 +437,34 @@ mod tests {
         );
         let retry = ytdlp_args("https://music.youtube.com/watch?v=dQw4w9WgXcQ", false);
         assert!(!retry.iter().any(|a| a == "--no-js-runtimes"));
+    }
+
+    #[test]
+    fn transient_errors_are_retryable() {
+        let ssl = ResolveError::Failed(
+            "yt-dlp failed: ERROR: [youtube] abc: Unable to download API page: [SSL: TLSV1_ALERT_INTERNAL_ERROR] tlsv1 alert internal error".to_string(),
+        );
+        assert!(ssl.retryable());
+        assert!(ResolveError::Timeout.retryable());
+
+        for msg in [
+            "tlsv1 alert internal error",
+            "SSLError: bad handshake",
+            "SSL: CERTIFICATE_VERIFY_FAILED",
+            "Connection reset by peer",
+            "Request timed out",
+            "Temporary failure in name resolution",
+            "Network is unreachable",
+            "EOF occurred in violation of protocol",
+        ] {
+            assert!(is_transient_error(msg), "expected transient: {msg}");
+            assert!(ResolveError::Failed(msg.to_string()).retryable());
+        }
+
+        assert!(!is_transient_error("this video is unavailable"));
+        assert!(!ResolveError::Failed("generic exit 1".to_string()).retryable());
+        assert!(!ResolveError::Unavailable("gone".to_string()).retryable());
+        assert!(!ResolveError::InvalidId("bad".to_string()).retryable());
+        assert!(!ResolveError::MissingBinary("no yt-dlp".to_string()).retryable());
     }
 }

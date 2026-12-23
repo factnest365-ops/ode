@@ -1,16 +1,16 @@
-use deck::library::Db;
-use deck::types::Track;
-use deck::ytmusic::auth::{build_sapisidhash, CookieAuth};
-use deck::ytmusic::mutate;
-use deck::ytmusic::parse::{
+use ode::library::Db;
+use ode::types::Track;
+use ode::ytmusic::auth::{build_sapisidhash, CookieAuth};
+use ode::ytmusic::mutate;
+use ode::ytmusic::parse::{
     is_signin_required, parse_lyrics, parse_player_stream_url, parse_playlist_browse,
     parse_radio_next, parse_search, parse_watch_tabs, LyricsResult, SearchItem,
 };
-use deck::ytmusic::sync::{
+use ode::ytmusic::sync::{
     cache_lyrics, read_cached_lyrics, read_history, read_likes, write_track_cache,
 };
-use deck::ytmusic::url_cache::{parse_expire_param, UrlTtlCache};
-use deck::ytmusic::{normalize_playlist_browse_id, InnerTubeClient, SearchFilter, YtError};
+use ode::ytmusic::url_cache::{parse_expire_param, UrlTtlCache};
+use ode::ytmusic::{normalize_playlist_browse_id, InnerTubeClient, SearchFilter, YtError};
 use serde_json::json;
 
 #[test]

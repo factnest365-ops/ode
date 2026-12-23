@@ -131,7 +131,7 @@ pub enum MediaKeyEvent {
 }
 
 /// Graceful wrapper around `souvlaki::MediaControls`. Acts as a safe no-op
-/// when `DECK_NO_MEDIA_KEYS=1` or when macOS media controls are unavailable.
+/// when `ODE_NO_MEDIA_KEYS=1` or when macOS media controls are unavailable.
 pub struct NowPlayingBridge {
     controls: Option<souvlaki::MediaControls>,
     rx: Receiver<MediaKeyEvent>,
@@ -147,15 +147,15 @@ impl NowPlayingBridge {
         F: Fn() + Send + Sync + 'static,
     {
         let (tx, rx) = channel();
-        let disabled = std::env::var("DECK_NO_MEDIA_KEYS")
+        let disabled = std::env::var("ODE_NO_MEDIA_KEYS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         if disabled {
             return NowPlayingBridge { controls: None, rx };
         }
         let cfg = souvlaki::PlatformConfig {
-            dbus_name: "deck",
-            display_name: "Deck",
+            dbus_name: "ode",
+            display_name: "Ode",
             hwnd: None,
         };
         let controls = match souvlaki::MediaControls::new(cfg) {

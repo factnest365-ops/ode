@@ -1,4 +1,4 @@
-# Deck v1 — Agent-First Music Client Spec & Build Plan
+# Ode v1 — Agent-First Music Client Spec & Build Plan
 
 > **Status:** Handoff spec for the executing agent.  
 > **Scope rule:** v1 explicitly **excludes** the taste-learning engine, taste profiles, preference-rule DSL, and taste interviews (deferred to v2). Everything else below is in scope for v1.  
@@ -10,9 +10,9 @@
 
 One tiny, native **Rust** binary that operates in three modes:
 
-1. **Wake-on-demand engine (`deckd`)** — auto-starts on the first CLI, API, or UI call; owns `mpv`, YouTube Music (InnerTube), `yt-dlp`, Spotify public playlist import, SQLite state, and the safety gate; idles at ~0% CPU when paused and exits after a configurable idle timeout when no playback or UI client is attached.
-2. **Agent interface (`deck <cmd> --json` + Unix socket + opt-in localhost HTTP API)** — built for AI agents to play, queue, search, browse the user's YouTube Music library, steer mood/radio playback, read lyrics/context, and import Spotify playlists. **No MCP.**
-3. **Beautiful, attachable TUI (`deck` / `deck ui`)** — crisp, productive terminal UI (~3–6 MB while open, 0 MB when detached) connected over the same Unix socket. Closing it never interrupts audio; opening it lets the user watch the agent DJ live and override anything instantly.
+1. **Wake-on-demand engine (`oded`)** — auto-starts on the first CLI, API, or UI call; owns `mpv`, YouTube Music (InnerTube), `yt-dlp`, Spotify public playlist import, SQLite state, and the safety gate; idles at ~0% CPU when paused and exits after a configurable idle timeout when no playback or UI client is attached.
+2. **Agent interface (`ode <cmd> --json` + Unix socket + opt-in localhost HTTP API)** — built for AI agents to play, queue, search, browse the user's YouTube Music library, steer mood/radio playback, read lyrics/context, and import Spotify playlists. **No MCP.**
+3. **Beautiful, attachable TUI (`ode` / `ode ui`)** — crisp, productive terminal UI (~3–6 MB while open, 0 MB when detached) connected over the same Unix socket. Closing it never interrupts audio; opening it lets the user watch the agent DJ live and override anything instantly.
 
 ### Core Principles
 - **YouTube Music is primary** for playback, playlists, albums, artists, search, moods, lyrics, and **recommendations/radio**.
@@ -26,7 +26,7 @@ One tiny, native **Rust** binary that operates in three modes:
 
 Do **not** build these in v1:
 - **Taste subsystem (deferred to v2):** no taste-learning engine, no behavioral scoring/re-ranking, no `taste profile` generator, no multi-turn taste interviews, no `"never play X"` rule engine, no time-of-day weighting, no mood-to-seed learning memory. *(In v1, agents can still browse raw YT Music likes/history/playlists directly and check local playback history, and handle their own reasoning.)*
-- **No MCP** (`deck mcp` is removed).
+- **No MCP** (`ode mcp` is removed).
 - **No Electron, Tauri, WebView, Node, or resident Python runtime.**
 - **No `tokio`** (use OS threads + `mpsc` channels + one reducer loop).
 - **No external plugin host / dynamic libraries.**
@@ -43,7 +43,7 @@ Do **not** build these in v1:
 ### Dependencies
 | Layer | Choice | Notes |
 |---|---|---|
-| Language/build | Rust (`opt-level = "s"`, `lto = true`, `strip = true`, `panic = "abort"` optional after testing) | Single binary `deck` containing daemon, CLI, and TUI modes. |
+| Language/build | Rust (`opt-level = "s"`, `lto = true`, `strip = true`, `panic = "abort"` optional after testing) | Single binary `ode` containing daemon, CLI, and TUI modes. |
 | Concurrency | `std::thread` + `std::sync::mpsc` | No async runtime overhead. |
 | YT Music API | Direct InnerTube HTTP client (`ureq` + `rustls`, streaming/scoped JSON parse) | Fast (100–300 ms), tiny RAM; unlocks playlists, albums, artists, search, radio/automix, related, moods, lyrics, continuations. |
 | Stream resolver | `yt-dlp` short-lived subprocess (`-f bestaudio -g --no-playlist`) | Handles YouTube n-sig/cipher churn without embedding JS. Reaped immediately after URL resolution. |
@@ -54,18 +54,18 @@ Do **not** build these in v1:
 | OS media | `souvlaki` | macOS Now Playing + media keys (graceful no-op if unavailable). |
 | Serialization | `serde` + `serde_json` | Used for IPC, API, CLI `--json`, and InnerTube parsing. |
 | HTTP API (opt-in) | Minimal `tiny_http` or raw `TcpListener` on `127.0.0.1` | Off by default; bearer token required when enabled. |
-| Errors/logs | `anyhow`, `thiserror`, rotating file log at `~/.local/state/deck/deck.log` | Cap log size (e.g., 5 MB). |
+| Errors/logs | `anyhow`, `thiserror`, rotating file log at `~/.local/state/ode/ode.log` | Cap log size (e.g., 5 MB). |
 
 ### Memory Targets (Hard Gates on macOS)
 Measure via `ps -o rss=,vsz=,command=` and `footprint <pid>` on Apple Silicon/Intel macOS:
 
 | Process / Mode | Steady-State RSS Target |
 |---|---|
-| `deckd` (idle, paused, no UI) | **≤ 12 MB** |
-| `deckd` (playing, 500-track queue) | **≤ 18 MB** |
+| `oded` (idle, paused, no UI) | **≤ 12 MB** |
+| `oded` (playing, 500-track queue) | **≤ 18 MB** |
 | `mpv` (audio-only, capped demuxer) | **≤ 30–45 MB** |
 | `yt-dlp` (idle) | **0 MB** (must never stay resident) |
-| `deck ui` (attached) | **+3–6 MB** (**0 MB** detached) |
+| `ode ui` (attached) | **+3–6 MB** (**0 MB** detached) |
 | **Combined playing (agent-only)** | **≤ 60 MB** |
 | **Combined playing (UI open)** | **≤ 68 MB** |
 
@@ -73,7 +73,7 @@ Measure via `ps -o rss=,vsz=,command=` and `footprint <pid>` on Apple Silicon/In
 1. Store only compact track structs in RAM (`id`, `title`, `artist`, `album`, `duration_secs`, `source`, `source_url`). Never keep expiring stream URLs in persistence, full InnerTube JSON payloads, audio buffers, or full history tables in RAM.
 2. Paginate playlists, search results, history, and radio continuations in chunks of **25–50** items.
 3. Prefetch **at most 1 track ahead** (~20 s before current track EOF).
-4. Artwork: disk cache at `~/.cache/deck/art` with size cap (e.g., 50 MB LRU on disk); **max 4 decoded images** in RAM LRU; skip fetching/decoding when artwork pane is hidden or running over SSH.
+4. Artwork: disk cache at `~/.cache/ode/art` with size cap (e.g., 50 MB LRU on disk); **max 4 decoded images** in RAM LRU; skip fetching/decoding when artwork pane is hidden or running over SSH.
 5. Do not spawn `ffmpeg` or keep extra sidecar daemons running.
 6. Clear transient buffers immediately after InnerTube/Spotify JSON extraction.
 7. Run a 2-hour soak check verifying flat RSS across radio playback, skips, playlist loads, and UI attach/detach cycles.
@@ -84,8 +84,8 @@ Measure via `ps -o rss=,vsz=,command=` and `footprint <pid>` on Apple Silicon/In
 
 ```text
 src/
-  main.rs            Mode dispatch: `deck` / `deck ui` (TUI), `deck daemon`, `deck <cmd>` (CLI)
-  config.rs          Paths (~/.config/deck, ~/.local/state/deck, ~/.cache/deck), settings, idle timeout
+  main.rs            Mode dispatch: `ode` / `ode ui` (TUI), `ode daemon`, `ode <cmd>` (CLI)
+  config.rs          Paths (~/.config/ode, ~/.local/state/ode, ~/.cache/ode), settings, idle timeout
   daemon/
     mod.rs           Wake-on-demand startup, singleton lock, idle auto-exit, client hub
     server.rs        Unix socket (0600) JSON-RPC/NDJSON + event broadcast
@@ -121,10 +121,10 @@ src/
 ```
 
 ### Runtime Invariants
-- `app.rs` owns mutable playback/queue/session state inside `deckd`. UI and CLI are pure clients over the Unix socket.
+- `app.rs` owns mutable playback/queue/session state inside `oded`. UI and CLI are pure clients over the Unix socket.
 - `player::mpv` is the sole owner of the mpv socket; track end, pause, seek, position, duration, and errors derive from mpv property events (not blind polling).
 - Stream URLs expire: store only canonical `source_url` / `video_id`; resolve fresh stream URL at play time (+1 prefetch); on HTTP 403/playback error, re-resolve once before marking item failed and skipping.
-- Failed/unavailable/region-locked tracks emit a structured error event and skip cleanly; they never wedge the queue or panic `deckd`.
+- Failed/unavailable/region-locked tracks emit a structured error event and skip cleanly; they never wedge the queue or panic `oded`.
 - Every network call uses a cancellable request id; stale responses are dropped.
 
 ---
@@ -143,16 +143,16 @@ Browser cookies allow agents to read the user's real YouTube Music likes, histor
 3. **Optional Account Isolation:**
    - Document supporting a dedicated/secondary Google account path for zero risk to a primary account.
 4. **Data Scope:**
-   - `deck yt sync` mirrors the user's YT Music likes, recent history, and library playlists into SQLite (`yt_sync_cache`) so agents can browse them quickly and offline/repeatedly with zero extra network load.
+   - `ode yt sync` mirrors the user's YT Music likes, recent history, and library playlists into SQLite (`yt_sync_cache`) so agents can browse them quickly and offline/repeatedly with zero extra network load.
 
 ---
 
 ## 6. Agent Interface Specification (CLI + JSON API, Zero MCP)
 
 ### Transport
-- **Primary:** Unix domain socket at `~/.local/state/deck/deck.sock` (permissions `0600`). Connecting auto-spawns `deckd` if not running (wake-on-demand).
-- **Optional:** Localhost HTTP/1.1 API (`127.0.0.1:<port>`, bearer token in `~/.config/deck/api.token`, **off by default**). Same JSON request/response shapes as Unix socket.
-- **Event stream:** `deck events --json` (and `GET /events` NDJSON) emits live events (`track_changed`, `state_changed`, `queue_updated`, `progress`, `error`, `human_override`, `proposal_created`, `proposal_applied`, `sync_complete`) so agents don't poll.
+- **Primary:** Unix domain socket at `~/.local/state/ode/ode.sock` (permissions `0600`). Connecting auto-spawns `oded` if not running (wake-on-demand).
+- **Optional:** Localhost HTTP/1.1 API (`127.0.0.1:<port>`, bearer token in `~/.config/ode/api.token`, **off by default**). Same JSON request/response shapes as Unix socket.
+- **Event stream:** `ode events --json` (and `GET /events` NDJSON) emits live events (`track_changed`, `state_changed`, `queue_updated`, `progress`, `error`, `human_override`, `proposal_created`, `proposal_applied`, `sync_complete`) so agents don't poll.
 
 ### Output & Ergonomics
 - Global flags on CLI commands: `--json`, `--fields a,b,c`, `--limit <n>`, `--timeout <ms>`.
@@ -160,90 +160,90 @@ Browser cookies allow agents to read the user's real YouTube Music likes, histor
   - Success: `{"ok":true,"data":{...}}`
   - Error: `{"ok":false,"error":{"code":"...","message":"...","retryable":bool}}`
 - Exit codes: `0` ok, `1` runtime error, `2` usage/bad args, `3` auth required/expired, `4` confirmation required, `5` not found.
-- `deck help --agent` emits a compact machine-readable command schema (flags, args, return shapes) so any AI agent can discover the entire API in one call.
+- `ode help --agent` emits a compact machine-readable command schema (flags, args, return shapes) so any AI agent can discover the entire API in one call.
 
 ### Command Surface (v1)
 
 ```text
 # Lifecycle & discovery
-deck daemon [start|stop|status|pid]
-deck ui                                 # Attach beautiful TUI (same as bare `deck`)
-deck status --json                      # Current track, state, pos, dur, vol, eq, mode, active seed/mood, pending proposals, rss_kb
-deck events --json                      # NDJSON event stream
-deck help --agent                       # Compact machine-readable CLI reference
+ode daemon [start|stop|status|pid]
+ode ui                                 # Attach beautiful TUI (same as bare `ode`)
+ode status --json                      # Current track, state, pos, dur, vol, eq, mode, active seed/mood, pending proposals, rss_kb
+ode events --json                      # NDJSON event stream
+ode help --agent                       # Compact machine-readable CLI reference
 
 # Playback & audio (autonomous)
-deck play [<url|video_id|query|path>]   # Play immediately (or resume if omitted)
-deck pause | resume | toggle | stop
-deck next | prev | seek <sec|+10|-10>
-deck volume <0-100|+5|-5>
-deck speed <0.5-2.0>
-deck eq <preset|off|list>               # Presets applied via mpv af=
-deck normalize <on|off>                 # Loudness normalization via mpv
-deck crossfade <0-12>                   # Crossfade seconds (0 = gapless)
-deck sleep <minutes|off>
+ode play [<url|video_id|query|path>]   # Play immediately (or resume if omitted)
+ode pause | resume | toggle | stop
+ode next | prev | seek <sec|+10|-10>
+ode volume <0-100|+5|-5>
+ode speed <0.5-2.0>
+ode eq <preset|off|list>               # Presets applied via mpv af=
+ode normalize <on|off>                 # Loudness normalization via mpv
+ode crossfade <0-12>                   # Crossfade seconds (0 = gapless)
+ode sleep <minutes|off>
 
 # Unified queue (autonomous)
-deck queue ls [--limit 50] --json
-deck queue add <url|id|query|path> [--next]
-deck queue rm <index|item_id>
-deck queue mv <from> <to>
-deck queue clear [--played]
-deck queue shuffle <on|off|toggle>
-deck queue repeat <off|one|all>
-deck queue save <name>                  # Save current queue as local SQLite playlist
+ode queue ls [--limit 50] --json
+ode queue add <url|id|query|path> [--next]
+ode queue rm <index|item_id>
+ode queue mv <from> <to>
+ode queue clear [--played]
+ode queue shuffle <on|off|toggle>
+ode queue repeat <off|one|all>
+ode queue save <name>                  # Save current queue as local SQLite playlist
 
 # YouTube Music browsing, search, radio & mood (primary — zero Spotify recs)
-deck search "<query>" [--type song|album|artist|playlist|all] [--limit 20] --json
-deck browse playlist <id|url> [--page-token <tok>] --json
-deck browse album <id|url> --json
-deck browse artist <id|url> --json
-deck browse moods [--category <id>] --json
-deck radio [<id|url|current>] [--append|--replace] [--count 25]
-deck related [<id|url|current>] [--limit 20] --json
-deck mood "<vibe>" [--seed <id>] [--count 25]   # v1: direct YT Music mood shelf/search/radio seed (no learned taste DB)
-deck lyrics [<id|current>] [--synced] --json
-deck context [<id|current>] --json      # Track metadata, source, radio seed/origin, local play count
-deck history [--limit 50] --json
+ode search "<query>" [--type song|album|artist|playlist|all] [--limit 20] --json
+ode browse playlist <id|url> [--page-token <tok>] --json
+ode browse album <id|url> --json
+ode browse artist <id|url> --json
+ode browse moods [--category <id>] --json
+ode radio [<id|url|current>] [--append|--replace] [--count 25]
+ode related [<id|url|current>] [--limit 20] --json
+ode mood "<vibe>" [--seed <id>] [--count 25]   # v1: direct YT Music mood shelf/search/radio seed (no learned taste DB)
+ode lyrics [<id|current>] [--synced] --json
+ode context [<id|current>] --json      # Track metadata, source, radio seed/origin, local play count
+ode history [--limit 50] --json
 
 # Local playlists (SQLite — autonomous)
-deck playlist ls --json
-deck playlist show <id|name> [--limit 50] --json
-deck playlist create <name>
-deck playlist add <playlist> <id|url|query>
-deck playlist rm-item <playlist> <index>
-deck playlist rename <playlist> <new_name>
-deck playlist delete <playlist>         # Requires --confirm <token> if non-empty, or undoable
+ode playlist ls --json
+ode playlist show <id|name> [--limit 50] --json
+ode playlist create <name>
+ode playlist add <playlist> <id|url|query>
+ode playlist rm-item <playlist> <index>
+ode playlist rename <playlist> <new_name>
+ode playlist delete <playlist>         # Requires --confirm <token> if non-empty, or undoable
 
 # Spotify public playlist import (metadata only -> YT Music ATV)
-deck import spotify <url|uri> [--save-as <name>] [--auto-accept] --json
+ode import spotify <url|uri> [--save-as <name>] [--auto-accept] --json
 # Returns: { matched: [...], low_confidence: [...], unmatched: [...], playlist_id? }
 
 # Real YouTube Music account (cookie-auth, safety-gated)
-deck yt status --json                   # Auth state (never prints secrets), last sync time, rate-limit state
-deck yt sync [--scope likes|history|playlists|all]
-deck yt likes [--limit 50] --json       # Reads SQLite mirror (fast, zero network unless --refresh)
-deck yt history [--limit 50] --json     # Reads SQLite mirror
-deck yt playlists [--limit 50] --json   # Reads SQLite mirror
-deck yt like <video_id> --propose --json
-deck yt unlike <video_id> --propose --json
-deck yt playlist create "<title>" [--desc "..."] --propose --json
-deck yt playlist add <playlist_id> <video_id> --propose --json
-deck yt playlist rm <playlist_id> <set_video_id> --propose --json
-deck yt apply --confirm <token> --json
-deck yt reject <token> --json
+ode yt status --json                   # Auth state (never prints secrets), last sync time, rate-limit state
+ode yt sync [--scope likes|history|playlists|all]
+ode yt likes [--limit 50] --json       # Reads SQLite mirror (fast, zero network unless --refresh)
+ode yt history [--limit 50] --json     # Reads SQLite mirror
+ode yt playlists [--limit 50] --json   # Reads SQLite mirror
+ode yt like <video_id> --propose --json
+ode yt unlike <video_id> --propose --json
+ode yt playlist create "<title>" [--desc "..."] --propose --json
+ode yt playlist add <playlist_id> <video_id> --propose --json
+ode yt playlist rm <playlist_id> <set_video_id> --propose --json
+ode yt apply --confirm <token> --json
+ode yt reject <token> --json
 
 # Proposals, audit & undo
-deck proposals ls --json
-deck audit [--limit 50] --json
-deck undo [--last|<audit_id>] --json
+ode proposals ls --json
+ode audit [--limit 50] --json
+ode undo [--last|<audit_id>] --json
 ```
 
 ---
 
 ## 7. SQLite Schema (v1)
 
-Disk-backed at `~/.local/state/deck/deck.db` (WAL mode, capped page cache):
+Disk-backed at `~/.local/state/ode/ode.db` (WAL mode, capped page cache):
 
 - `tracks`: `id TEXT PRIMARY KEY` (canonical e.g. `yt:<videoId>` or `local:<hash>`), `source TEXT`, `source_id TEXT`, `source_url TEXT`, `title TEXT`, `artist TEXT`, `album TEXT`, `duration_secs INT`, `artwork_url TEXT`, `music_video_type TEXT`, `updated_at INT`.
 - `queue_items`: `item_id INTEGER PRIMARY KEY`, `pos INT`, `track_id TEXT`, `origin TEXT` (`human`|`agent`|`radio`|`playlist`|`spotify_import`), `origin_detail TEXT` (e.g. seed ID or mood string), `added_at INT`.
@@ -261,7 +261,7 @@ Disk-backed at `~/.local/state/deck/deck.db` (WAL mode, capped page cache):
 
 ---
 
-## 8. Beautiful, Productive Attachable TUI (`deck` / `deck ui`)
+## 8. Beautiful, Productive Attachable TUI (`ode` / `ode ui`)
 
 Renders purely from Unix socket state + NDJSON events (no direct DB/mpv ownership).
 
@@ -277,7 +277,7 @@ Renders purely from Unix socket state + NDJSON events (no direct DB/mpv ownershi
   - **Command palette (`:` or `Ctrl+P`):** fuzzy access to playback, moods, playlists, EQ, sleep timer, Spotify import, and theme switch.
 - **Themes:** at least 3 built-in (dark refined default, high-contrast light, terminal-native), truecolor + 256 + 16 fallbacks.
 - **Human always wins:** manual skip, pause, stop, seek, or queue edit immediately preempts the agent and emits a `human_override` event.
-- **Zero wasted work:** when terminal isn't attached, `deckd` sends no UI frames and decodes no artwork.
+- **Zero wasted work:** when terminal isn't attached, `oded` sends no UI frames and decodes no artwork.
 
 ---
 
@@ -293,22 +293,22 @@ Renders purely from Unix socket state + NDJSON events (no direct DB/mpv ownershi
 **Gate:** Go/no-go for every external dependency with real macOS RSS numbers.
 
 ### Phase 1 — Wake-on-Demand Daemon, Playback & Agent CLI Spine
-1. Cargo workspace/single binary (`deckd` + `deck` CLI), `app.rs` reducer, Unix socket (`0600`) with auto-spawn & idle shutdown timer.
+1. Cargo workspace/single binary (`oded` + `ode` CLI), `app.rs` reducer, Unix socket (`0600`) with auto-spawn & idle shutdown timer.
 2. `player::mpv` owner with strict memory caps + `resolve::ytdlp` on-demand resolver (1-track prefetch + retry-once on 403).
 3. SQLite migrations + queue/playback persistence (restores paused on relaunch).
 4. Core CLI (`daemon`, `status`, `events`, `help --agent`, `play/pause/resume/toggle/stop/next/prev/seek/volume/speed/eq/normalize/crossfade/sleep`, `queue *`, `history`).
 5. Integration test with generated silent audio fixture + fake-mpv contract tests.
 
-**Gate:** Cold `deck play <url> --json` wakes `deckd`, plays audio, streams `deck events --json`, exits `yt-dlp` (0 MB idle), combined RSS **≤ 60 MB**.
+**Gate:** Cold `ode play <url> --json` wakes `oded`, plays audio, streams `ode events --json`, exits `yt-dlp` (0 MB idle), combined RSS **≤ 60 MB**.
 
 ### Phase 2 — Full YouTube Music Engine & Safe Cookie Sync
 1. Isolated `src/ytmusic/` client with rate limiter, jitter, exponential backoff, circuit breaker.
 2. Search (`song|album|artist|playlist|all`), browse (`playlist`, `album`, `artist`, `moods`), paginated continuations.
-3. YT Music **radio/automix** (`next`), **related** (`browse`), **mood** (`deck mood` mapping directly to mood shelves/search/radio seeds), **lyrics** (synced/plain + SQLite cache), **context**.
-4. Cookie/Keychain loader (redacted everywhere, unauth fallback) + rate-limited `deck yt sync` into `yt_sync_cache` + `deck yt likes|history|playlists`.
+3. YT Music **radio/automix** (`next`), **related** (`browse`), **mood** (`ode mood` mapping directly to mood shelves/search/radio seeds), **lyrics** (synced/plain + SQLite cache), **context**.
+4. Cookie/Keychain loader (redacted everywhere, unauth fallback) + rate-limited `ode yt sync` into `yt_sync_cache` + `ode yt likes|history|playlists`.
 5. Local SQLite playlists CRUD + recorded JSON fixture tests.
 
-**Gate:** 100-track YT Music playlist expands in <3 s without spawning `yt-dlp` for metadata; `deck radio` plays continuously with no immediate repeats; lyrics/search/browse/sync all work safely with redacted secrets.
+**Gate:** 100-track YT Music playlist expands in <3 s without spawning `yt-dlp` for metadata; `ode radio` plays continuously with no immediate repeats; lyrics/search/browse/sync all work safely with redacted secrets.
 
 ### Phase 3 — Spotify Public Playlist Import (Metadata Only)
 1. Parse `open.spotify.com/playlist/...` and `spotify:playlist:...` without login or Premium.
@@ -321,25 +321,25 @@ Renders purely from Unix socket state + NDJSON events (no direct DB/mpv ownershi
 **Gate:** Public Spotify playlist imports to playable YT Music playlist without login; radio from an imported track uses YT Music exclusively.
 
 ### Phase 4 — Proposal Gate, Audit/Undo, HTTP API & Media Keys
-1. Confirmation-token gate (`--propose` -> `deck yt apply --confirm <token>` / `reject`) for all real YT Music mutations (like/unlike, create/add/rm playlist) and non-empty playlist deletes.
-2. Complete `audit_log` + `deck undo` for queue/playlist/playback mutations.
+1. Confirmation-token gate (`--propose` -> `ode yt apply --confirm <token>` / `reject`) for all real YT Music mutations (like/unlike, create/add/rm playlist) and non-empty playlist deletes.
+2. Complete `audit_log` + `ode undo` for queue/playlist/playback mutations.
 3. Opt-in `127.0.0.1` HTTP/1.1 API with bearer token (off by default).
 4. Optional local file/folder scan (`lofty`) + macOS Now Playing / media keys (`souvlaki`).
 
-**Gate:** Automated mutation without `--confirm` fails with exit code `4` and creates a pending proposal; applying with valid token executes once and audits cleanly; `deck undo` reverses local mutations.
+**Gate:** Automated mutation without `--confirm` fails with exit code `4` and creates a pending proposal; applying with valid token executes once and audits cleanly; `ode undo` reverses local mutations.
 
-### Phase 5 — Beautiful Attachable TUI (`deck` / `deck ui`)
+### Phase 5 — Beautiful Attachable TUI (`ode` / `ode ui`)
 1. Socket-only TUI client (`ratatui` + `crossterm`): Now Playing, Queue, Lyrics, Search & Browse, Library (incl. synced YT Music mirror), Activity/Audit, Approval Banner, Command Palette.
 2. Disk-first artwork cache (`ratatui-image`, max 4 decoded in RAM, SSH fallback).
 3. Themes (dark refined, light high-contrast, terminal-native; truecolor/256/16 fallback).
-4. Verify human override emits `human_override` and detaching leaves `deckd` playing at 0 MB UI overhead.
+4. Verify human override emits `human_override` and detaching leaves `oded` playing at 0 MB UI overhead.
 
 **Gate:** Visual pass at `80×24`, `120×40`, `200×60`; combined RSS playing with UI open **≤ 68 MB**; attach/detach cycles leak 0 MB.
 
 ### Phase 6 — Soak Testing, Hardening & Packaging
 1. **2-hour memory soak test:** continuous radio, skips, playlist loads, lyrics, artwork toggle, UI attach/detach, idle auto-exit. Confirm flat RSS.
 2. Contract & unit test suite green (reducer, InnerTube fixtures, fake mpv, Spotify matcher, CLI JSON envelope & exit codes, proposal/audit/undo, secret redaction).
-3. Release build check (`opt-level = "s"`, `lto = true`, `strip = true`), clear missing-binary errors for `mpv`/`yt-dlp`, `deck help --agent` + concise `docs/agent-guide.md`.
+3. Release build check (`opt-level = "s"`, `lto = true`, `strip = true`), clear missing-binary errors for `mpv`/`yt-dlp`, `ode help --agent` + concise `docs/agent-guide.md`.
 
 ---
 
@@ -351,17 +351,17 @@ Renders purely from Unix socket state + NDJSON events (no direct DB/mpv ownershi
 | Expiring stream URLs | Never persist them; resolve at play time + prefetch 1; auto re-resolve once on 403/playback failure. |
 | Spotify public endpoint breakage | Decoupled optional importer; clear structured error without affecting YT Music core. |
 | Memory creep | Hard RSS gate every phase; no `tokio`, no `ffmpeg`, no plugins, capped `mpv` demuxer, bounded artwork LRU, 2-hour soak test. |
-| Unwanted agent writes | Confirmation token required for real YT Music mutations, full audit log, `deck undo`, human override always wins. |
+| Unwanted agent writes | Confirmation token required for real YT Music mutations, full audit log, `ode undo`, human override always wins. |
 
 ---
 
 ## 11. Acceptance Checklist (v1 Done)
-- [ ] Cold `deck play <yt-music-url> --json` wakes `deckd` and starts audio.
+- [ ] Cold `ode play <yt-music-url> --json` wakes `oded` and starts audio.
 - [ ] 100-track YT Music playlist loads in <3 s via InnerTube; `yt-dlp` stays at 0 MB idle.
-- [ ] `deck radio`, `deck related`, `deck mood`, `deck lyrics`, `deck context` all work from YouTube Music (zero Spotify recommendations).
-- [ ] `deck yt sync` safely mirrors likes/history/playlists to SQLite with secrets redacted and rate limits enforced.
-- [ ] `deck yt like/playlist --propose` refuses unconfirmed execution (exit `4`) and executes once on `--confirm <token>`.
+- [ ] `ode radio`, `ode related`, `ode mood`, `ode lyrics`, `ode context` all work from YouTube Music (zero Spotify recommendations).
+- [ ] `ode yt sync` safely mirrors likes/history/playlists to SQLite with secrets redacted and rate limits enforced.
+- [ ] `ode yt like/playlist --propose` refuses unconfirmed execution (exit `4`) and executes once on `--confirm <token>`.
 - [ ] Public Spotify playlist imports without login/Premium and matches onto YT Music `ATV` tracks.
-- [ ] `deck` / `deck ui` attaches cleanly, looks polished down to `80×24`, detaches with zero audio interruption.
+- [ ] `ode` / `ode ui` attaches cleanly, looks polished down to `80×24`, detaches with zero audio interruption.
 - [ ] RSS stays **≤ 60 MB** headless / **≤ 68 MB** with UI open across a 2-hour soak test.
 - [ ] Zero MCP code, zero taste-engine code.

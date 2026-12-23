@@ -691,7 +691,7 @@ pub fn fetch_lrclib_lyrics(
     fetch_lrclib_lyrics_with_agent(&agent, title, artist, duration_secs)
 }
 
-/// Shared-agent variant so `deckd` never allocates a second TLS cert store.
+/// Shared-agent variant so `oded` never allocates a second TLS cert store.
 pub fn fetch_lrclib_lyrics_with_agent(
     agent: &ureq::Agent,
     title: &str,
@@ -716,7 +716,7 @@ pub fn fetch_lrclib_lyrics_with_agent(
     let resp = agent
         .get(&url)
         .timeout(Duration::from_secs(4))
-        .set("User-Agent", "deck/0.1 (local music client)")
+        .set("User-Agent", "ode/0.1 (local music client)")
         .call()
         .ok()?;
     let val: Value = resp.into_json().ok()?;
@@ -744,7 +744,7 @@ pub fn fetch_lrclib_lyrics_with_agent(
 }
 
 /// Hint macOS libmalloc to release freed 1-3 MB InnerTube JSON pages right away
-/// so `deckd` stays lean even after heavy search/radio sessions.
+/// so `oded` stays lean even after heavy search/radio sessions.
 #[cfg(target_os = "macos")]
 pub fn release_unused_heap() {
     extern "C" {

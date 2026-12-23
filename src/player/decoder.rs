@@ -191,6 +191,59 @@ impl Drop for Decoder {
     }
 }
 
+const STDERR_TAIL_MAX_BYTES: usize = 8192;
+
+fn truncate_tail_utf8(t: &mut String, max_bytes: usize) {
+    if t.len() <= max_bytes {
+        return;
+    }
+    let mut cut = (t.len() / 2).max(t.len().saturating_sub(max_bytes));
+    while cut < t.len() && !t.is_char_boundary(cut) {
+        cut += 1;
+    }
+    t.drain(..cut);
+}
+
+fn pump_stdout_pcm(
+    mut stdout: impl Read,
+    tx: SyncSender<Vec<f32>>,
+    frames_writer: Arc<AtomicU64>,
+    read_failed: Arc<AtomicBool>,
+    stderr_tail: Arc<Mutex<String>>,
+) {
+    let mut buf = vec![0u8; CHUNK_FRAMES * CHANNELS * 4];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                read_failed.store(true, Ordering::Relaxed);
+                let msg = crate::redact::redact(&format!("stdout read error: {e}"));
+                if let Ok(mut t) = stderr_tail.lock() {
+                    if !t.is_empty() && !t.ends_with('\n') {
+                        t.push('\n');
+                    }
+                    t.push_str(&msg);
+                    truncate_tail_utf8(&mut t, STDERR_TAIL_MAX_BYTES);
+                }
+                break;
+            }
+            Ok(n) => {
+                let usable = n - (n % 4);
+                let mut samples = Vec::with_capacity(usable / 4);
+                for chunk in buf[..usable].as_chunks::<4>().0 {
+                    samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                let frames = (samples.len() / CHANNELS) as u64;
+                if tx.send(samples).is_err() {
+                    break;
+                }
+                frames_writer.fetch_add(frames, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub fn spawn_decoder(
     source: &str,
     start_pos_secs: f64,
@@ -222,30 +275,16 @@ pub fn spawn_decoder(
 
     let frames_read = Arc::new(AtomicU64::new(0));
     let consumed_out = Arc::new(AtomicU64::new(0));
+    let read_failed = Arc::new(AtomicBool::new(false));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
     let (tx, rx): (SyncSender<Vec<f32>>, Receiver<Vec<f32>>) = sync_channel(CHANNEL_BOUND);
 
-    let mut stdout = child.stdout.take().expect("stdout piped");
+    let stdout = child.stdout.take().expect("stdout piped");
     let frames_writer = frames_read.clone();
+    let failed_writer = read_failed.clone();
+    let stdout_tail = stderr_tail.clone();
     std::thread::spawn(move || {
-        let mut buf = vec![0u8; CHUNK_FRAMES * CHANNELS * 4];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let usable = n - (n % 4);
-                    let mut samples = Vec::with_capacity(usable / 4);
-                    for chunk in buf[..usable].as_chunks::<4>().0 {
-                        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                    }
-                    let frames = (samples.len() / CHANNELS) as u64;
-                    if tx.send(samples).is_err() {
-                        break;
-                    }
-                    frames_writer.fetch_add(frames, Ordering::Relaxed);
-                }
-            }
-        }
+        pump_stdout_pcm(stdout, tx, frames_writer, failed_writer, stdout_tail);
     });
 
     if let Some(mut stderr) = child.stderr.take() {
@@ -259,10 +298,7 @@ pub fn spawn_decoder(
                         let text = crate::redact::redact(&String::from_utf8_lossy(&buf[..n]));
                         if let Ok(mut t) = tail.lock() {
                             t.push_str(&text);
-                            if t.len() > 8192 {
-                                let cut = t.len() / 2;
-                                t.drain(..cut);
-                            }
+                            truncate_tail_utf8(&mut t, STDERR_TAIL_MAX_BYTES);
                         }
                     }
                 }
@@ -275,7 +311,7 @@ pub fn spawn_decoder(
         cur: Vec::new(),
         cur_off: 0,
         disconnected: AtomicBool::new(false),
-        read_failed: Arc::new(AtomicBool::new(false)),
+        read_failed,
         frames_read,
         consumed_out,
         child: Some(Arc::new(Mutex::new(child))),
@@ -522,5 +558,81 @@ mod tests {
         assert!(!shared.ended.load(Ordering::Relaxed));
         let err = shared.take_error().expect("expected mid-track error");
         assert!(err.contains("http range 500"), "{err}");
+    }
+
+    #[test]
+    fn truncate_tail_utf8_handles_multibyte_boundaries() {
+        let mut s = "é".repeat(5000); // 10_000 bytes, 2 bytes/char
+        truncate_tail_utf8(&mut s, STDERR_TAIL_MAX_BYTES);
+        assert!(s.len() <= STDERR_TAIL_MAX_BYTES);
+        assert!(s.chars().all(|c| c == 'é'));
+
+        // Exact odd-half byte length: 4097 chars = 8194 bytes -> len/2 = 4097 (mid-char)
+        let mut odd = "é".repeat(4097);
+        truncate_tail_utf8(&mut odd, STDERR_TAIL_MAX_BYTES);
+        assert!(odd.len() <= STDERR_TAIL_MAX_BYTES);
+        assert_eq!(odd.len() % 2, 0);
+        assert!(odd.chars().all(|c| c == 'é'));
+    }
+
+    struct FailingPcmReader {
+        emitted: bool,
+    }
+
+    impl Read for FailingPcmReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.emitted {
+                self.emitted = true;
+                // Emit 2 stereo frames (16 bytes of f32le silence).
+                let bytes = [0u8; 16];
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pipe snapped",
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_stdout_read_error_sets_read_failed_and_reports_error() {
+        let (tx, rx) = sync_channel(2);
+        let frames_read = Arc::new(AtomicU64::new(0));
+        let consumed_out = Arc::new(AtomicU64::new(0));
+        let read_failed = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tail = Arc::new(Mutex::new(String::new()));
+
+        pump_stdout_pcm(
+            FailingPcmReader { emitted: false },
+            tx,
+            frames_read.clone(),
+            read_failed.clone(),
+            tail.clone(),
+        );
+
+        assert!(read_failed.load(Ordering::Relaxed));
+        let dec = Decoder::from_native_channel(
+            rx,
+            frames_read,
+            consumed_out,
+            stop_flag,
+            read_failed,
+            0.0,
+            1.0,
+            Some(10.0),
+            tail,
+        );
+        let mut shared = Shared {
+            primary: Some(dec),
+            ..Shared::default()
+        };
+        let mut out = vec![0.0f32; 512];
+        assert_eq!(shared.pull(&mut out), 2);
+        assert!(!shared.ended.load(Ordering::Relaxed));
+        let err = shared.take_error().expect("expected stdout read error");
+        assert!(err.contains("pipe snapped"), "{err}");
     }
 }

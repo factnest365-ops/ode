@@ -1,7 +1,7 @@
-use deck::daemon::http::{ct_eq, load_or_create_token, start_http_server, MAX_BODY_BYTES};
-use deck::library::local::{is_supported_audio, scan_path};
-use deck::media::{ArtworkCache, NowPlayingBridge};
-use deck::safety::{SafetyError, SafetyGate, UndoAction};
+use ode::daemon::http::{ct_eq, load_or_create_token, start_http_server, MAX_BODY_BYTES};
+use ode::library::local::{is_supported_audio, scan_path};
+use ode::media::{ArtworkCache, NowPlayingBridge};
+use ode::safety::{SafetyError, SafetyGate, UndoAction};
 use rusqlite::Connection;
 use serde_json::json;
 use std::io::{Read, Write};
@@ -100,7 +100,7 @@ fn http_send(addr: std::net::SocketAddr, req: &str) -> String {
 fn http_server_enforces_bearer_and_body_cap_and_routes() {
     assert!(ct_eq("abc123", "abc123"));
     assert!(!ct_eq("abc123", "abc124"));
-    let dir = std::env::temp_dir().join(format!("deck-http-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ode-http-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let tok = load_or_create_token(&dir.join("api.token")).unwrap();
     assert!(!tok.is_empty());
@@ -157,7 +157,7 @@ fn http_server_enforces_bearer_and_body_cap_and_routes() {
 
 #[test]
 fn local_scanner_filters_extensions_and_skips_hidden() {
-    let dir = std::env::temp_dir().join(format!("deck-local-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ode-local-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("song.flac"), b"dummy").unwrap();
@@ -175,7 +175,7 @@ fn local_scanner_filters_extensions_and_skips_hidden() {
 
 #[test]
 fn artwork_cache_lru_evicts_oldest_and_media_bridge_noop() {
-    let dir = std::env::temp_dir().join(format!("deck-art-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ode-art-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cache = ArtworkCache::new(&dir, 1500);
     let p1 = cache.put_bytes("https://img/1", &vec![1u8; 800]).unwrap();
@@ -189,7 +189,7 @@ fn artwork_cache_lru_evicts_oldest_and_media_bridge_noop() {
     );
     assert!(p2.exists());
 
-    std::env::set_var("DECK_NO_MEDIA_KEYS", "1");
+    std::env::set_var("ODE_NO_MEDIA_KEYS", "1");
     let mut bridge = NowPlayingBridge::new();
     assert!(!bridge.is_active());
     bridge.update_metadata("T", Some("A"), Some("Al"), Some(120), None);

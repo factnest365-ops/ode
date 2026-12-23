@@ -1,6 +1,6 @@
 //! Attachable `ratatui` TUI client (zero direct DB/mpv/ffmpeg ownership).
 //!
-//! Connects purely over `<state>/deck.sock`. Closing the UI leaves `deckd`
+//! Connects purely over `<state>/ode.sock`. Closing the UI leaves `oded`
 //! playing uninterrupted at 0 MB UI overhead.
 
 pub mod client;
@@ -27,7 +27,7 @@ pub use theme::{ColorMode, Theme, ThemeKind};
 pub use views::render;
 
 /// Background RPC completion sent back to the UI loop so the terminal never
-/// freezes waiting on `deckd` and daemon errors are NEVER silently swallowed.
+/// freezes waiting on `oded` and daemon errors are NEVER silently swallowed.
 pub struct ActionOutcome {
     pub method: String,
     pub resp: Result<Value, String>,

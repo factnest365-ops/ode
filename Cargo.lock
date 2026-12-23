@@ -449,25 +449,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "deck"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "crossterm",
- "libc",
- "lofty",
- "matroska-demuxer",
- "ratatui",
- "rusqlite",
- "rusty-opus",
- "serde",
- "serde_json",
- "sha1",
- "souvlaki",
- "ureq",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1169,6 +1150,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c8bb09a4a2b1d668170cfe0a7d5bc103f8999fb316c98099b6a9939c9f2e79d"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "ode"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "crossterm",
+ "libc",
+ "lofty",
+ "matroska-demuxer",
+ "ratatui",
+ "rusqlite",
+ "rusty-opus",
+ "serde",
+ "serde_json",
+ "sha1",
+ "souvlaki",
+ "ureq",
 ]
 
 [[package]]

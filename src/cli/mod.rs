@@ -1,4 +1,4 @@
-//! Agent CLI (`deck <cmd> --json`). Pure socket client: wakes the daemon on
+//! Agent CLI (`ode <cmd> --json`). Pure socket client: wakes the daemon on
 //! demand, speaks one-line JSON requests, prints the standard envelope and
 //! maps error codes to the spec exit codes.
 
@@ -159,7 +159,7 @@ fn spawn_daemon(paths: &Paths, extra_args: &[String]) -> Result<(), ClientError>
     let exe = std::env::current_exe().map_err(|e| {
         ClientError::new(
             "runtime_error",
-            format!("cannot locate deck binary: {e}"),
+            format!("cannot locate ode binary: {e}"),
             false,
         )
     })?;
@@ -198,7 +198,7 @@ fn spawn_daemon(paths: &Paths, extra_args: &[String]) -> Result<(), ClientError>
         });
     }
     cmd.spawn()
-        .map_err(|e| ClientError::new("runtime_error", format!("cannot spawn deckd: {e}"), true))?;
+        .map_err(|e| ClientError::new("runtime_error", format!("cannot spawn oded: {e}"), true))?;
     Ok(())
 }
 
@@ -350,24 +350,24 @@ fn parse_relative_or_abs(tok: &str) -> Option<Value> {
 }
 
 fn human_help() -> String {
-    "deck - agent-first music client (v1)\n\
+    "ode - agent-first music client (v1)\n\
      \n\
-     deck | deck ui                                    attach ratatui TUI (0 MB detached)\n\
-     deck play [<url|video_id|path>] [--json]\n\
-     deck pause|resume|toggle|stop|next|prev\n\
-     deck seek <sec|+10|-10> | volume <0-100|+5|-5> | speed <0.5-2.0>\n\
-     deck eq <flat|bass|vocal|bright|night|off|list> | normalize <on|off> | crossfade <0-12> | sleep <min|off>\n\
-     deck queue ls|add|rm|mv|clear|shuffle|repeat|save\n\
-     deck search \"<query>\" [--type song|album|artist|playlist|all] [--limit 20]\n\
-     deck browse playlist|album|artist|moods <id|url>\n\
-     deck radio [<id|url|current>] [--replace] [--count 25] | related [<id|current>]\n\
-     deck mood \"<vibe>\" [--seed <id>] [--count 25]\n\
-     deck lyrics [<id|current>] | context | history [--limit 50]\n\
-     deck playlist ls|show|create|add|rm-item|rename|delete\n\
-     deck import spotify <url|uri> [--save-as <name>] [--auto-accept]\n\
-     deck yt status|sync|likes|history|playlists|like|unlike|playlist|apply|reject\n\
-     deck proposals ls | audit [--limit 50] | undo [--last|<id>] | local scan <path>\n\
-     deck daemon [start|stop|status|pid] | status | events | help --agent\n"
+     ode | ode ui                                    attach ratatui TUI (0 MB detached)\n\
+     ode play [<url|video_id|path>] [--json]\n\
+     ode pause|resume|toggle|stop|next|prev\n\
+     ode seek <sec|+10|-10> | volume <0-100|+5|-5> | speed <0.5-2.0>\n\
+     ode eq <flat|bass|vocal|bright|night|off|list> | normalize <on|off> | crossfade <0-12> | sleep <min|off>\n\
+     ode queue ls|add|rm|mv|clear|shuffle|repeat|save\n\
+     ode search \"<query>\" [--type song|album|artist|playlist|all] [--limit 20]\n\
+     ode browse playlist|album|artist|moods <id|url>\n\
+     ode radio [<id|url|current>] [--replace] [--count 25] | related [<id|current>]\n\
+     ode mood \"<vibe>\" [--seed <id>] [--count 25]\n\
+     ode lyrics [<id|current>] | context | history [--limit 50]\n\
+     ode playlist ls|show|create|add|rm-item|rename|delete\n\
+     ode import spotify <url|uri> [--save-as <name>] [--auto-accept]\n\
+     ode yt status|sync|likes|history|playlists|like|unlike|playlist|apply|reject\n\
+     ode proposals ls | audit [--limit 50] | undo [--last|<id>] | local scan <path>\n\
+     ode daemon [start|stop|status|pid] | status | events | help --agent\n"
         .to_string()
 }
 
@@ -377,7 +377,7 @@ fn human_help() -> String {
 
 fn agent_help() -> Value {
     json!({
-        "name": "deck",
+        "name": "ode",
         "version": env!("CARGO_PKG_VERSION"),
         "description": "Agent-first music client CLI. All commands accept --json, --fields a,b,c, --limit <n>, --timeout <ms>. Success envelope {\"ok\":true,\"data\":{...}}; error {\"ok\":false,\"error\":{\"code\",\"message\",\"retryable\"}}.",
         "exit_codes": {"0": "ok", "1": "runtime error", "2": "usage/bad args", "3": "auth required/expired", "4": "confirmation required", "5": "not found"},
@@ -412,7 +412,7 @@ fn agent_help() -> Value {
             {"name": "playlist rm-item", "args": "<playlist> <index 1-based>", "returns": {"removed": "bool"}},
             {"name": "playlist rename", "args": "<playlist> <new_name>", "returns": {"id": "int", "name": "string"}},
             {"name": "playlist delete", "args": "<playlist>", "flags": ["--confirm [token]"], "returns": {"deleted": "bool"}, "note": "non-empty playlists require --confirm (exit 4 without it; a proposal token is issued)"},
-            {"name": "ui", "args": "", "returns": "attaches ratatui TUI over Unix socket (same as bare `deck`)"},
+            {"name": "ui", "args": "", "returns": "attaches ratatui TUI over Unix socket (same as bare `ode`)"},
             {"name": "search", "args": "<query>", "flags": ["--type <song|album|artist|playlist|all>", "--limit <n>"], "returns": {"items": "search items", "continuation": "string|null"}},
             {"name": "browse", "args": "playlist|album|artist|moods <id|url>", "flags": ["--page-token <tok>", "--category <params>"], "returns": "browse page"},
             {"name": "radio", "args": "[<id|url|current>]", "flags": ["--append|--replace", "--count <n>"], "returns": {"seed": "string", "added": "int"}},
@@ -445,7 +445,7 @@ pub fn run(args: &[String]) -> i32 {
             println!("{}", ok_envelope(agent_help()));
             return EXIT_OK;
         }
-        // Bare `deck` attaches the beautiful ratatui TUI (waking deckd first).
+        // Bare `ode` attaches the beautiful ratatui TUI (waking oded first).
         if let Err(e) = connect_waking(&paths, global.timeout_ms, &[]) {
             return print_client_error(&global, &e);
         }
@@ -745,7 +745,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         _ => usage_err(
             &global,
-            &format!("unknown command: {cmd} (try `deck help --agent`)"),
+            &format!("unknown command: {cmd} (try `ode help --agent`)"),
         ),
     }
 }

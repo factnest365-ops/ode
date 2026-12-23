@@ -207,7 +207,7 @@ impl StreamOwner {
     fn new(shared: Arc<Mutex<Shared>>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<StreamCmd>();
         std::thread::Builder::new()
-            .name("deck-audio-out".to_string())
+            .name("ode-audio-out".to_string())
             .spawn(move || {
                 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
                 let mut stream: Option<cpal::Stream> = None;

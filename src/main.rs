@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Hidden foreground daemon entry: `deck daemon start --foreground`.
+    // Hidden foreground daemon entry: `ode daemon start --foreground`.
     if args.len() >= 3
         && args[0] == "daemon"
         && args[1] == "start"
@@ -24,22 +24,22 @@ fn main() -> ExitCode {
                 _ => i += 1,
             }
         }
-        let paths = deck::config::Paths::from_env();
-        let cfg = deck::daemon::DaemonConfig {
+        let paths = ode::config::Paths::from_env();
+        let cfg = ode::daemon::DaemonConfig {
             paths,
-            idle_timeout_secs: idle_timeout_secs.unwrap_or_else(deck::config::idle_timeout_secs),
+            idle_timeout_secs: idle_timeout_secs.unwrap_or_else(ode::config::idle_timeout_secs),
             audio_sink: audio_sink.unwrap_or_else(|| {
-                std::env::var("DECK_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string())
+                std::env::var("ODE_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string())
             }),
         };
-        match deck::daemon::run_foreground(cfg) {
+        match ode::daemon::run_foreground(cfg) {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
-                eprintln!("deckd: {e}");
+                eprintln!("oded: {e}");
                 ExitCode::from(1)
             }
         }
     } else {
-        ExitCode::from(deck::cli::run(&args) as u8)
+        ExitCode::from(ode::cli::run(&args) as u8)
     }
 }

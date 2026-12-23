@@ -1,8 +1,8 @@
-use deck::spotify::{
+use ode::spotify::{
     extract_embed_playlist, import_playlist, parse_playlist_id, pick_best_match, score_candidate,
     MatchOutcome, SpotifyError, SpotifyTrack,
 };
-use deck::types::Track;
+use ode::types::Track;
 use serde_json::json;
 
 fn yt_candidate(id: &str, title: &str, artist: &str, dur: i64, mv_type: &str) -> Track {
@@ -162,7 +162,7 @@ fn matcher_prefers_atv_penalizes_covers_and_respects_duration() {
     ));
 
     // Full import report buckets.
-    let pl = deck::spotify::SpotifyPlaylist {
+    let pl = ode::spotify::SpotifyPlaylist {
         playlist_id: "37i9dQZF1DXcBWIGoYBM5M".into(),
         title: "Mix".into(),
         source_url: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into(),

@@ -60,10 +60,8 @@ impl Hub {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        let subs = self.subs.lock().unwrap();
-        for tx in subs.values() {
-            let _ = tx.send(line.clone());
-        }
+        let mut subs = self.subs.lock().unwrap();
+        subs.retain(|_, tx| tx.send(line.clone()).is_ok());
     }
     fn subscriber_count(&self) -> usize {
         self.subs.lock().unwrap().len()
@@ -240,6 +238,8 @@ struct PendingLoad {
     reply: Option<Sender<Value>>,
     /// If true, resolve failure advances to next candidate automatically.
     chain_skip: bool,
+    /// Preserve `current_retried = true` when this load is a RetryOnce attempt.
+    is_retry: bool,
 }
 
 struct Reducer {
@@ -335,7 +335,7 @@ impl Reducer {
             "daemon_rss_kb": daemon_kb,
             "decoder_rss_kb": decoder_kb,
             "decoder_pids": self.backend.child_pids(),
-            "audio_sink": std::env::var("DECK_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string()),
+            "audio_sink": std::env::var("ODE_AUDIO_SINK").unwrap_or_else(|_| "coreaudio".to_string()),
             "subscribers": self.hub.subscriber_count(),
             "active_radio_seed": self.active_radio_seed,
             "active_mood": self.active_mood,
@@ -376,31 +376,6 @@ impl Reducer {
             if let Ok(hid) = self.db.history_start(&item.id, "agent") {
                 self.app.current_history_id = Some(hid);
             }
-        }
-    }
-
-    fn resolve_source(&self, item: &QueueItem) -> Result<String, Fail> {
-        if item.track.is_local() {
-            let path = item.track.source_url.clone();
-            if !std::path::Path::new(&path).is_file() {
-                return Err(Fail::new(
-                    "not_found",
-                    format!("local file not found: {path}"),
-                    false,
-                ));
-            }
-            Ok(path)
-        } else {
-            let video_id = item.track.source_id.clone();
-            // Fast path: RAM-only TTL cache + InnerTube player probe (~150-400 ms, 0 MB spike).
-            if let Some((url, _)) = self.yt.resolve_stream_fast(&video_id) {
-                return Ok(url);
-            }
-            // Fallback: on-demand yt-dlp with Phase 0 flags (reaped immediately).
-            let canonical = item.track.source_url.clone();
-            let url = resolve_stream_url(&canonical).map_err(Fail::from_resolve)?;
-            self.yt.cache_stream_url(&video_id, url.clone());
-            Ok(url)
         }
     }
 
@@ -469,6 +444,20 @@ impl Reducer {
         reply: Option<Sender<Value>>,
         chain_skip: bool,
     ) {
+        self.begin_load_at_inner(idx, pos, attempts, max_attempts, reply, chain_skip, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_load_at_inner(
+        &mut self,
+        idx: usize,
+        pos: f64,
+        attempts: usize,
+        max_attempts: usize,
+        reply: Option<Sender<Value>>,
+        chain_skip: bool,
+        is_retry: bool,
+    ) {
         let item = match self.app.queue.get(idx) {
             Some(i) => i.clone(),
             None => {
@@ -499,6 +488,9 @@ impl Reducer {
         if let Some(res) = fast_source {
             match res.and_then(|src| self.finish_load_item(&item, &src, pos)) {
                 Ok(()) => {
+                    if is_retry {
+                        self.app.current_retried = true;
+                    }
                     if let Some(tx) = reply {
                         let _ = tx.send(ok(self.status_data()));
                     }
@@ -513,11 +505,14 @@ impl Reducer {
         // Cold path: resolve via yt-dlp on a background thread so pause/vol/seek/status/F8 stay instant!
         self.cancel_pending_load("superseded by newer track request");
         self.app.set_current(Some(item.item_id), pos);
+        if is_retry {
+            self.app.current_retried = true;
+        }
         let gen = self.load_gen;
         let canonical = item.track.source_url.clone();
         let (tx, rx) = channel();
         std::thread::Builder::new()
-            .name("deck-resolve".to_string())
+            .name("ode-resolve".to_string())
             .spawn(move || {
                 let res = resolve_stream_url(&canonical).map_err(Fail::from_resolve);
                 let _ = tx.send(res);
@@ -532,6 +527,7 @@ impl Reducer {
             rx,
             reply,
             chain_skip,
+            is_retry,
         });
     }
 
@@ -621,6 +617,9 @@ impl Reducer {
                 }
                 match self.finish_load_item(&pl.item, &source, pl.pos) {
                     Ok(()) => {
+                        if pl.is_retry {
+                            self.app.current_retried = true;
+                        }
                         if let Some(tx) = pl.reply {
                             let _ = tx.send(ok(self.status_data()));
                         }
@@ -643,58 +642,6 @@ impl Reducer {
                 pl.reply,
                 pl.chain_skip,
             ),
-        }
-    }
-
-    /// One load+play attempt for queue index `idx` at `pos`.
-    fn start_item_at(&mut self, idx: usize, pos: f64) -> Result<(), Fail> {
-        let item = match self.app.queue.get(idx) {
-            Some(i) => i.clone(),
-            None => {
-                return Err(Fail::new(
-                    "not_found",
-                    "queue index out of range".to_string(),
-                    false,
-                ))
-            }
-        };
-        let source = self.resolve_source(&item)?;
-        self.finish_load_item(&item, &source, pos)
-    }
-
-    /// Start at `idx`, skipping cleanly past broken tracks (bounded).
-    fn start_chain_from(&mut self, mut idx: usize, pos: f64) -> Result<(), Fail> {
-        let mut attempts = 0usize;
-        let max_attempts = self.app.queue.len().max(1);
-        loop {
-            match self.start_item_at(idx, pos) {
-                Ok(()) => return Ok(()),
-                Err(f) => {
-                    self.emit(
-                        "error",
-                        json!({
-                            "code": f.code, "message": f.message, "retryable": f.retryable,
-                            "item_id": self.app.current_item_id,
-                        }),
-                    );
-                    if f.code == "missing_binary" || attempts >= max_attempts {
-                        self.app.state = PlayState::Paused;
-                        self.persist();
-                        return Err(f);
-                    }
-                    attempts += 1;
-                    match self.app.candidate_after_error() {
-                        Some(next) => idx = next,
-                        None => {
-                            self.app.state = PlayState::Stopped;
-                            self.app.position_secs = 0.0;
-                            self.persist();
-                            self.emit_state();
-                            return Err(f);
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -750,20 +697,8 @@ impl Reducer {
                 let idx = self.app.current_index();
                 let pos = self.app.position_secs;
                 if let Some(idx) = idx {
-                    match self.start_item_at(idx, pos) {
-                        Ok(()) => {
-                            // Keep the retry consumed for this instance.
-                            self.app.current_retried = true;
-                        }
-                        Err(f) => {
-                            if f.code == "missing_binary" {
-                                self.app.state = PlayState::Paused;
-                                self.persist();
-                                return;
-                            }
-                            self.skip_after_error();
-                        }
-                    }
+                    let max = self.app.queue.len().max(1);
+                    self.begin_load_at_inner(idx, pos, 0, max, None, true, true);
                 }
             }
             ErrorAction::Skip => self.skip_after_error(),
@@ -774,7 +709,8 @@ impl Reducer {
         self.finish_history(0.0, true);
         match self.app.candidate_after_error() {
             Some(idx) => {
-                let _ = self.start_chain_from(idx, 0.0);
+                let max = self.app.queue.len().max(1);
+                self.begin_load_at(idx, 0.0, 0, max, None, true);
             }
             None => {
                 self.backend.stop();
@@ -882,7 +818,7 @@ impl Reducer {
         let vid = item.track.source_id.clone();
         let next_item_id = item.item_id;
         std::thread::Builder::new()
-            .name("deck-prefetch".to_string())
+            .name("ode-prefetch".to_string())
             .spawn(move || {
                 let out = resolve_stream_url(&canonical)
                     .ok()
@@ -1000,7 +936,7 @@ impl Reducer {
         if track.is_local() {
             return;
         }
-        // Only enrich bare stub tracks (e.g. from `deck play <id|url>`).
+        // Only enrich bare stub tracks (e.g. from `ode play <id|url>`).
         let is_bare = track.title == track.source_id && track.artist.is_none();
         if !is_bare
             || self
@@ -1015,7 +951,7 @@ impl Reducer {
         let tx = self.req_tx.clone();
         let shared_agent = self.yt.shared_agent();
         std::thread::Builder::new()
-            .name("deck-enrich".to_string())
+            .name("ode-enrich".to_string())
             .spawn(move || {
                 let client = crate::ytmusic::InnerTubeClient::with_agent(None, shared_agent);
                 if let Ok(enriched) = client.fetch_track_metadata(&vid) {
@@ -1126,15 +1062,15 @@ impl Reducer {
         ok(self.status_data())
     }
 
-    fn do_resume(&mut self) -> Value {
+    fn do_resume(&mut self, reply: Sender<Value>) -> Option<Value> {
         if self.app.state == PlayState::Playing {
-            return ok(self.status_data());
+            return Some(ok(self.status_data()));
         }
         let idx = match self.app.current_index() {
             Some(i) => i,
             None => {
                 if self.app.queue.is_empty() {
-                    return err("not_found", "queue is empty", false);
+                    return Some(err("not_found", "queue is empty", false));
                 }
                 0
             }
@@ -1149,16 +1085,15 @@ impl Reducer {
                     });
                     self.persist();
                     self.emit_state();
-                    ok(self.status_data())
+                    Some(ok(self.status_data()))
                 }
-                Err(m) => Fail::from_backend(m).to_envelope(),
+                Err(m) => Some(Fail::from_backend(m).to_envelope()),
             }
         } else {
             let pos = self.app.position_secs;
-            match self.start_chain_from(idx, pos) {
-                Ok(()) => ok(self.status_data()),
-                Err(f) => f.to_envelope(),
-            }
+            let max = self.app.queue.len().max(1);
+            self.begin_load_at(idx, pos, 0, max, Some(reply), true);
+            None
         }
     }
 
@@ -1231,7 +1166,13 @@ impl Reducer {
             "play" => {
                 let input = params.get("input").and_then(|v| v.as_str());
                 match input {
-                    None => self.do_resume(),
+                    None => match self.do_resume(reply) {
+                        Some(v) => v,
+                        None => {
+                            self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                            return (None, false);
+                        }
+                    },
                     Some(inp) => match self.resolve_input_or_query(inp) {
                         Ok(track) => {
                             let _ = self.db.upsert_track(&track);
@@ -1252,12 +1193,24 @@ impl Reducer {
                 }
             }
             "pause" => self.do_pause(),
-            "resume" => self.do_resume(),
+            "resume" => match self.do_resume(reply) {
+                Some(v) => v,
+                None => {
+                    self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                    return (None, false);
+                }
+            },
             "toggle" => {
                 if self.app.state == PlayState::Playing {
                     self.do_pause()
                 } else {
-                    self.do_resume()
+                    match self.do_resume(reply) {
+                        Some(v) => v,
+                        None => {
+                            self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                            return (None, false);
+                        }
+                    }
                 }
             }
             "stop" => {
@@ -2682,7 +2635,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
 
     crate::config::append_log(
         &paths,
-        &format!("deckd started pid={} sink={}", std::process::id(), sink),
+        &format!("oded started pid={} sink={}", std::process::id(), sink),
     );
 
     let hub = Hub::new();
@@ -2695,7 +2648,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     let reducer_shutdown = shutdown.clone();
     let reducer_activity = activity.clone();
     let idle_secs = cfg.idle_timeout_secs;
-    let cookie_auth = std::env::var("DECK_YT_COOKIES")
+    let cookie_auth = std::env::var("ODE_YT_COOKIES")
         .ok()
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -2719,8 +2672,8 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
         rl: main_rl.clone(),
     };
 
-    // Opt-in localhost-only HTTP/1.1 API (off by default unless DECK_HTTP_PORT is set).
-    let http_srv = std::env::var("DECK_HTTP_PORT")
+    // Opt-in localhost-only HTTP/1.1 API (off by default unless ODE_HTTP_PORT is set).
+    let http_srv = std::env::var("ODE_HTTP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
         .and_then(|port| {
@@ -2924,7 +2877,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
     let _ = accept_handle.join();
     let _ = reducer_handle.join();
     let _ = std::fs::remove_file(paths.socket_path());
-    crate::config::append_log(&paths, "deckd stopped");
+    crate::config::append_log(&paths, "oded stopped");
     // lock_file dropped here -> flock released.
     drop(lock_file);
     Ok(())
@@ -2945,10 +2898,26 @@ mod tests {
         );
         let bare = track_from_input("dQw4w9WgXcQ").unwrap();
         assert_eq!(bare.id, "yt:dQw4w9WgXcQ");
-        std::fs::write("/tmp/deck-test-input.flac", b"fake").unwrap();
-        let local = track_from_input("/tmp/deck-test-input.flac").unwrap();
+        std::fs::write("/tmp/ode-test-input.flac", b"fake").unwrap();
+        let local = track_from_input("/tmp/ode-test-input.flac").unwrap();
         assert_eq!(local.source, "local");
         assert!(track_from_input("some random query words").is_err());
         assert!(track_from_input("https://music.youtube.com/playlist?list=PLxxxx").is_err());
+    }
+
+    #[test]
+    fn hub_broadcast_prunes_disconnected_subscribers() {
+        let hub = Hub::new();
+        let (tx1, rx1) = channel();
+        let (tx2, _rx2) = channel();
+        {
+            let mut subs = hub.subs.lock().unwrap();
+            subs.insert(1, tx1);
+            subs.insert(2, tx2);
+        }
+        assert_eq!(hub.subscriber_count(), 2);
+        drop(rx1);
+        hub.broadcast("{\"event\":\"ping\"}".to_string());
+        assert_eq!(hub.subscriber_count(), 1);
     }
 }

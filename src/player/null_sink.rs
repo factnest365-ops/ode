@@ -1,5 +1,5 @@
 //! NullAudioSink: silent consume-at-realtime backend for tests/headless.
-//! `DECK_NULL_FAST=1` consumes as fast as the decoder can produce.
+//! `ODE_NULL_FAST=1` consumes as fast as the decoder can produce.
 
 use crate::player::backend::{AudioBackend, AudioSettings};
 use crate::player::decoder::CHANNELS;
@@ -31,7 +31,7 @@ impl NullAudioSink {
         self.running.store(true, Ordering::Relaxed);
         let running = self.running.clone();
         let shared = self.core.shared.clone();
-        let fast = std::env::var("DECK_NULL_FAST")
+        let fast = std::env::var("ODE_NULL_FAST")
             .map(|v| v == "1")
             .unwrap_or(false);
         self.consumer = Some(std::thread::spawn(move || {
