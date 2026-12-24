@@ -2,6 +2,13 @@
 name = "ode"
 version = "0.1.0"
 edition = "2021"
+description = "Local-only, macOS-first, agent-first music client and Studio Bento TUI in a single tiny Rust binary"
+license = "MIT"
+repository = "https://github.com/factnest365-ops/ode"
+homepage = "https://github.com/factnest365-ops/ode"
+readme = "README.md"
+keywords = ["music", "tui", "youtube-music", "cli", "audio"]
+categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,15 +1,38 @@
 # Ode
 
-> Formerly `deck` (binary `ode`, daemon `oded`, env prefix `ODE_*`, XDG dirs `~/.config/ode`, `~/.local/state/ode`, `~/.cache/ode`).
+[![CI](https://github.com/factnest365-ops/ode/actions/workflows/ci.yml/badge.svg)](https://github.com/factnest365-ops/ode/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/factnest365-ops/ode)](https://github.com/factnest365-ops/ode/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Agent-first music client for macOS. One tiny native Rust binary (`ode`):
-- **`oded`** — wake-on-demand daemon owning pure-Rust WebM/Opus playback (with `ffmpeg` fallback), YouTube Music (InnerTube), on-demand `yt-dlp`, Spotify public playlist import, SQLite state, local **Ode For You** recommendations, and the confirmation/audit gate.
+> Local-only, macOS-first, **agent-first music client** in a single tiny native Rust binary (~4.9 MB, no `tokio`, no Electron, no MCP server).
+
+- **`oded`** — wake-on-demand daemon owning pure-Rust WebM/Opus playback (with `ffmpeg` fallback), YouTube Music (InnerTube), on-demand `yt-dlp`, Spotify public playlist import, SQLite state, local **Ode For You** recommendations (EWMA + UCB1 + MMR), and a confirmation/audit gate.
 - **`ode <cmd> --json`** — sharp agent CLI + Unix socket (`0600`) + NDJSON event stream + opt-in localhost HTTP API (**no MCP**).
-- **`ode` / `ode ui`** — **Studio** `ratatui` TUI: zero box-soup, crisp Ghostty/Kitty 256px hero artwork, toggleable Queue rail/drawer (`q`), For You feed (`F`), synced lyrics (`L`), mouse seek/scroll, and 0 MB overhead when detached.
+- **`ode` / `ode ui`** — **Studio Bento Max** `ratatui` TUI: zero box-soup, Ghostty/Kitty hero artwork, inline left-side shelf thumbnails, live 12-band waveform, fullscreen synced lyrics (`F`), compact mini-player (`M`), EQ strip (`E`), toggleable Queue rail (`q`), sidebar (`b`), mouse seek/scroll, and 0 MB overhead when detached.
+
+## Install (macOS)
+
+### `curl` one-liner (recommended)
+```sh
+curl -fsSL https://raw.githubusercontent.com/factnest365-ops/ode/main/install.sh | sh
+```
+Pin a specific version or install path:
+```sh
+ODE_VERSION=v0.1.0 ODE_INSTALL_DIR=/usr/local/bin \
+  curl -fsSL https://raw.githubusercontent.com/factnest365-ops/ode/main/install.sh | sh
+```
+
+### Cargo (from GitHub)
+```sh
+cargo install --git https://github.com/factnest365-ops/ode.git
+```
+
+### Homebrew (via generated formula in Releases)
+Each tagged release publishes a ready-to-use `ode.rb` formula alongside the `aarch64-apple-darwin` and `x86_64-apple-darwin` tarballs and `SHA256SUMS` on the [Releases page](https://github.com/factnest365-ops/ode/releases).
 
 ## Quick Start
 ```sh
-ode                                    # open Studio TUI
+ode                                    # open Studio Bento TUI
 ode play "late night jazz" --json      # search & play immediately
 ode for-you --count 25 --enqueue       # local EWMA + UCB1 + MMR recommendations
 ode taste status --json                # inspect local taste profile
@@ -18,6 +41,25 @@ ode taste dislike current --skip       # local dislike + skip (3 skips pivot vib
 ode help --agent                       # full machine-readable discovery
 ```
 
-Canonical v1 spec: [docs/v1-spec.md](docs/v1-spec.md)  
-Ode For You v2 spec: [docs/v2-taste-spec.md](docs/v2-taste-spec.md)  
-Repo operating contract: [AGENTS.md](AGENTS.md)
+### TUI Shortcuts
+| Key | Action |
+| --- | --- |
+| `/` | Search songs, albums, artists, playlists, or paste a Spotify playlist URL |
+| `Space` | Play / pause |
+| `l` / `x` | Like / dislike (+ skip) current track |
+| `E` | Toggle EQ preset strip |
+| `M` | Toggle compact mini-player |
+| `F` | Toggle fullscreen hero + synced lyrics |
+| `q` | Toggle Queue rail / drawer |
+| `b` | Toggle sidebar |
+| `:` | Command palette |
+| `?` | Help overlay |
+
+## Docs
+- Architecture: [docs/architecture.md](docs/architecture.md)
+- Canonical v1 spec: [docs/v1-spec.md](docs/v1-spec.md)
+- Ode For You v2 spec: [docs/v2-taste-spec.md](docs/v2-taste-spec.md)
+- Operating contract: [AGENTS.md](AGENTS.md)
+
+## License
+[MIT](LICENSE)
