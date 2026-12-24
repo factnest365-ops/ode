@@ -550,13 +550,15 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 }
 
                 let full_area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
-                // Virtualized inline card art pool (Home Bento shelves only; cleared when leaving Home).
-                let grid_slots = if state.tab == ActiveTab::NowPlaying
-                    && !state.session_queue_active
-                    && !fx.intro_active()
-                {
+                // Virtualized inline card art pool (Home Bento shelves and Search cards; cleared on tab switch/scroll).
+                let grid_slots = if fx.intro_active() {
+                    Vec::new()
+                } else if state.tab == ActiveTab::NowPlaying && !state.session_queue_active {
                     let center = views::center_stage_rect(full_area, &state);
                     views::home::collect_art_slots(center, &state)
+                } else if state.tab == ActiveTab::Browse {
+                    let center = views::center_stage_rect(full_area, &state);
+                    views::collect_browse_art_slots(center, &state)
                 } else {
                     Vec::new()
                 };
@@ -994,7 +996,7 @@ fn handle_mouse(
                     fx.trigger_pulse(rect);
                     if state.browse_cursor == idx {
                         if let Some(res) = state.browse_results.get(idx).cloned() {
-                            if res.kind == "track" || res.kind == "song" {
+                            if res.kind == "track" || res.kind == "song" || res.kind == "video" {
                                 state.session_queue_active = true;
                                 spawn_human_action(
                                     paths,
@@ -1003,6 +1005,23 @@ fn handle_mouse(
                                     json!({ "input": res.id }),
                                 );
                                 state.status_message = Some(format!("Loading: {}", res.title));
+                            } else if res.kind == "playlist" {
+                                state.status_message =
+                                    Some(format!("Opening playlist: {}", res.title));
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "search",
+                                    json!({ "query": res.title, "limit": 25, "browse_id": res.id }),
+                                );
+                            } else {
+                                state.status_message = Some(format!("Opening: {}", res.title));
+                                spawn_human_action(
+                                    paths,
+                                    action_tx,
+                                    "search",
+                                    json!({ "query": res.title, "limit": 20, "browse_id": res.id }),
+                                );
                             }
                         }
                     } else {

@@ -244,6 +244,11 @@ fn core_capabilities_have_production_callers() {
             "call views::home::collect_art_slots from src/ui/mod.rs draw loop",
         ),
         (
+            "collect_browse_art_slots",
+            &["src/ui/views.rs"],
+            "call views::collect_browse_art_slots from src/ui/mod.rs draw loop for ActiveTab::Browse",
+        ),
+        (
             "render_wave_bars",
             &["src/player/envelope.rs"],
             "call render_wave_bars from src/ui/views/footer.rs",
@@ -289,4 +294,16 @@ fn home_and_explore_rpc_wired_in_ui_and_daemon() {
             "ORPHANED RPC ACTION {action} missing in src/daemon/server.rs. Fix: add {action} handler in src/daemon/server.rs"
         );
     }
+}
+
+#[test]
+fn search_cards_do_not_regress_to_text_kind_column() {
+    let files = load_prod_src();
+    let views = files
+        .get("src/ui/views.rs")
+        .expect("missing src/ui/views.rs");
+    assert!(
+        !views.contains("format!(\"{:<8}\", r.kind)"),
+        "REGRESSION: src/ui/views.rs renders literal `format!(\"{{:<8}}\", r.kind)` in the Search artwork column. Fix: render 6x3 Kitty/Ghostty artwork via collect_browse_art_slots instead"
+    );
 }

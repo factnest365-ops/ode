@@ -1140,6 +1140,102 @@ fn render_for_you(
     }
 }
 
+const BROWSE_ROW_H: u16 = 3;
+const BROWSE_ART_W: u16 = 6;
+const BROWSE_ART_H: u16 = 3;
+
+fn browse_list_area(area: Rect) -> Option<Rect> {
+    let pad = if area.width >= 60 { 3 } else { 1 };
+    let inner = Rect::new(
+        area.x + pad,
+        area.y + 1,
+        area.width.saturating_sub(pad * 2),
+        area.height.saturating_sub(1),
+    );
+    if inner.height < 4 || inner.width < 12 {
+        return None;
+    }
+    Some(Rect::new(
+        inner.x,
+        inner.y + 3,
+        inner.width,
+        inner.height.saturating_sub(3),
+    ))
+}
+
+fn browse_window(list_h: u16, total: usize, cursor: usize) -> (usize, usize) {
+    let visible = (list_h / BROWSE_ROW_H).max(1) as usize;
+    if total == 0 {
+        return (0, 0);
+    }
+    let sel = cursor.min(total.saturating_sub(1));
+    let offset = if sel >= visible { sel + 1 - visible } else { 0 };
+    let count = (total.saturating_sub(offset)).min(visible);
+    (offset, count)
+}
+
+fn browse_kind_hint(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "song" | "track" => ("♪", "Song · Click to play"),
+        "video" => ("▸", "Video · Click to play"),
+        "playlist" => ("♫", "Playlist · Click to open"),
+        "album" => ("◎", "Album · Click to open"),
+        "podcast" | "show" | "episode" => ("◉", "Show · Click to play"),
+        "artist" => ("✦", "Artist · Click to open"),
+        _ => ("♪", "Click to open"),
+    }
+}
+
+/// Collect visible left-side `6x3` Kitty/Ghostty artwork slots for Search cards.
+/// Matches the exact row and scroll geometry of `render_browse`.
+pub fn collect_browse_art_slots(
+    center: Rect,
+    state: &UiState,
+) -> Vec<crate::ui::art_grid::ArtSlot> {
+    if state.browse_results.is_empty() || !state.show_artwork || state.has_overlay() {
+        return Vec::new();
+    }
+    let Some(list_area) = browse_list_area(center) else {
+        return Vec::new();
+    };
+    if list_area.height < BROWSE_ROW_H || list_area.width < BROWSE_ART_W + 4 {
+        return Vec::new();
+    }
+    let size_px = match crate::ui::kitty_art::preferred_transmit_mode() {
+        crate::ui::kitty_art::TransmitMode::LocalFile => 128,
+        crate::ui::kitty_art::TransmitMode::DirectInline => 64,
+    };
+    let (offset, count) = browse_window(
+        list_area.height,
+        state.browse_results.len(),
+        state.browse_cursor,
+    );
+    let mut slots = Vec::with_capacity(count);
+    for row_i in 0..count {
+        let idx = offset + row_i;
+        let Some(r) = state.browse_results.get(idx) else {
+            continue;
+        };
+        let Some(url) = r.artwork_url.as_deref() else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        let row_y = list_area.y + (row_i as u16) * BROWSE_ROW_H;
+        if row_y + BROWSE_ART_H > list_area.y + list_area.height {
+            break;
+        }
+        slots.push(crate::ui::art_grid::ArtSlot {
+            key: format!("browse:{idx}:{}", r.id),
+            url: url.to_string(),
+            rect: Rect::new(list_area.x + 2, row_y, BROWSE_ART_W, BROWSE_ART_H),
+            size_px,
+        });
+    }
+    slots
+}
+
 fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, hits: &mut HitMap) {
     let pad = if area.width >= 60 { 3 } else { 1 };
     let inner = Rect::new(
@@ -1148,9 +1244,9 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         area.width.saturating_sub(pad * 2),
         area.height.saturating_sub(1),
     );
-    if inner.height < 4 {
+    let Some(list_area) = browse_list_area(area) else {
         return;
-    }
+    };
     let hdr = Line::from(vec![
         Span::styled(
             "Search results",
@@ -1199,12 +1295,6 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         Rect::new(inner.x, inner.y + 2, inner.width, 1),
         theme,
     );
-    let list_area = Rect::new(
-        inner.x,
-        inner.y + 3,
-        inner.width,
-        inner.height.saturating_sub(3),
-    );
     if state.browse_results.is_empty() {
         frame.render_widget(
             Paragraph::new(
@@ -1215,53 +1305,92 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         );
         return;
     }
-    let items: Vec<ListItem> = state
-        .browse_results
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let sel = i == state.browse_cursor;
-            let bar = if sel { "▌ " } else { "  " };
-            let bg = if sel { theme.bg_raise } else { theme.bg_panel };
-            ListItem::new(Line::from(vec![
-                Span::styled(bar, Style::default().fg(theme.accent)),
-                Span::styled(format!("{:<8}", r.kind), Style::default().fg(theme.fg_dim)),
-                Span::styled(
-                    r.title.clone(),
-                    Style::default().fg(theme.fg).add_modifier(if sel {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ),
-                Span::styled(
-                    if r.subtitle.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  ·  {}", r.subtitle)
-                    },
-                    Style::default().fg(theme.fg_muted),
-                ),
-            ]))
-            .style(Style::default().bg(bg))
-        })
-        .collect();
-    let mut ls = ratatui::widgets::ListState::default();
-    ls.select(Some(
-        state
-            .browse_cursor
-            .min(state.browse_results.len().saturating_sub(1)),
-    ));
-    frame.render_stateful_widget(List::new(items), list_area, &mut ls);
-    let off = ls.offset();
-    for r in 0..list_area.height as usize {
-        let idx = off + r;
-        if idx < state.browse_results.len() {
-            hits.push(
-                Rect::new(list_area.x, list_area.y + r as u16, list_area.width, 1),
-                HitTarget::BrowseRow(idx),
+
+    let (offset, count) = browse_window(
+        list_area.height,
+        state.browse_results.len(),
+        state.browse_cursor,
+    );
+    for row_i in 0..count {
+        let idx = offset + row_i;
+        let Some(r) = state.browse_results.get(idx) else {
+            continue;
+        };
+        let row_y = list_area.y + (row_i as u16) * BROWSE_ROW_H;
+        let card_h = BROWSE_ROW_H.min((list_area.y + list_area.height).saturating_sub(row_y));
+        if card_h == 0 {
+            break;
+        }
+        let sel = idx == state.browse_cursor;
+        let bg = if sel {
+            theme.bg_raise
+        } else if row_i % 2 == 1 {
+            theme.bg_rail
+        } else {
+            theme.bg_panel
+        };
+        let card_rect = Rect::new(list_area.x, row_y, list_area.width, card_h);
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), card_rect);
+
+        // Selection bar on cols 0..2
+        let bar_fg = if sel { theme.accent } else { theme.fg_dim };
+        let bar_sym = if sel { "▌" } else { " " };
+        for dy in 0..card_h {
+            frame.render_widget(
+                Paragraph::new(Span::styled(bar_sym, Style::default().fg(bar_fg))),
+                Rect::new(list_area.x, row_y + dy, 1, 1),
             );
         }
+
+        // Left-side 6x3 cover art slot (clean tinted placeholder only when missing/loading).
+        let (glyph, hint) = browse_kind_hint(&r.kind);
+        let art_w = BROWSE_ART_W.min(list_area.width.saturating_sub(2));
+        let art_rect = Rect::new(list_area.x + 2, row_y, art_w, card_h);
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme.bg_base)),
+            art_rect,
+        );
+        if art_w > 0 && card_h > 0 {
+            let gx = art_rect.x + art_w / 2;
+            let gy = art_rect.y + card_h / 2;
+            frame.render_widget(
+                Paragraph::new(Span::styled(glyph, Style::default().fg(theme.accent))),
+                Rect::new(gx, gy, 1, 1),
+            );
+        }
+
+        // Right text column: Title / Subtitle / Type + action hint
+        let text_x = list_area.x + 2 + art_w + 1;
+        let text_w = list_area.width.saturating_sub(2 + art_w + 1);
+        if text_w >= 4 {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(&r.title, text_w as usize),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                )),
+                Rect::new(text_x, row_y, text_w, 1),
+            );
+            if card_h >= 2 {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_chars(&r.subtitle, text_w as usize),
+                        Style::default().fg(theme.fg_muted),
+                    )),
+                    Rect::new(text_x, row_y + 1, text_w, 1),
+                );
+            }
+            if card_h >= 3 {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_chars(hint, text_w as usize),
+                        Style::default().fg(theme.fg_dim),
+                    )),
+                    Rect::new(text_x, row_y + 2, text_w, 1),
+                );
+            }
+        }
+
+        hits.push(card_rect, HitTarget::BrowseRow(idx));
     }
 }
 
