@@ -78,7 +78,7 @@ pub struct Decoder {
     start_pos_secs: f64,
     speed: f32,
     duration_src_secs: Option<f64>,
-    stderr_tail: Arc<Mutex<String>>,
+    pub(crate) stderr_tail: Arc<Mutex<String>>,
 }
 
 impl Decoder {

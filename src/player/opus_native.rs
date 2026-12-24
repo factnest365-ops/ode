@@ -61,6 +61,12 @@ fn parse_clen(url: &str) -> Option<u64> {
     None
 }
 
+/// True for transient HTTP statuses worth retrying (backoff + fresh agent).
+/// Permanent signed-URL failures (403/404/410) fail fast so the daemon can
+/// evict the dead URL and re-resolve a fresh one immediately.
+pub(crate) fn is_retryable_range_status(code: u16) -> bool {
+    matches!(code, 429 | 500 | 502 | 503 | 504)
+}
 /// Sliding-window `Read + Seek` adapter over HTTP byte ranges (single 256 KiB buffer).
 struct HttpRangeReader {
     agent: ureq::Agent,
@@ -124,12 +130,27 @@ impl HttpRangeReader {
                 .call()
             {
                 Ok(r) => r,
+                Err(ureq::Error::Status(code, _)) => {
+                    let err = io::Error::other(format!(
+                        "http range {range_hdr} status {code} attempt {}/{}",
+                        attempt + 1,
+                        MAX_RANGE_RETRIES
+                    ));
+                    if !is_retryable_range_status(code) || attempt + 1 == MAX_RANGE_RETRIES {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    continue;
+                }
                 Err(e) => {
                     last_err = Some(io::Error::other(format!(
                         "http range {range_hdr} attempt {}/{} failed: {e}",
                         attempt + 1,
                         MAX_RANGE_RETRIES
                     )));
+                    if attempt + 1 == MAX_RANGE_RETRIES {
+                        return Err(last_err.take().unwrap());
+                    }
                     continue;
                 }
             };
@@ -292,47 +313,15 @@ fn parse_opus_pre_skip(codec_private: Option<&[u8]>) -> usize {
 }
 
 /// Spawn an in-process pure-Rust WebM/Opus decoder feeding `Decoder`.
-/// Returns `Err` cleanly before spawning playback if the container/codec isn't Opus,
-/// so the caller can fall back transparently to `ffmpeg`.
+/// Returns immediately (<1ms): container open + initial HTTP range + Opus init
+/// run inside the background thread so the reducer never blocks on network I/O.
+/// Any open/decode failure is reported through `read_failed` + `stderr_tail`.
 pub fn spawn_native_opus(
     source: &str,
     start_pos_secs: f64,
     duration_src_secs: Option<f64>,
     settings: &AudioSettings,
 ) -> Result<Decoder, String> {
-    let reader = if source.starts_with("http://") || source.starts_with("https://") {
-        MediaSource::Http(
-            HttpRangeReader::new(source.to_string()).map_err(|e| format!("http open: {e}"))?,
-        )
-    } else {
-        MediaSource::File(std::fs::File::open(source).map_err(|e| format!("file open: {e}"))?)
-    };
-
-    let mut mkv = MatroskaFile::open(reader).map_err(|e| format!("webm open: {e:?}"))?;
-    let (track_num, channels, pre_skip) = {
-        let track = mkv
-            .tracks()
-            .iter()
-            .find(|t| t.track_type() == TrackType::Audio && t.codec_id() == "A_OPUS")
-            .ok_or_else(|| "no A_OPUS audio track in WebM container".to_string())?;
-        let ch = track
-            .audio()
-            .map(|a| a.channels().get() as usize)
-            .unwrap_or(2);
-        let pre = parse_opus_pre_skip(track.codec_private());
-        (track.track_number().get(), ch.clamp(1, 2), pre)
-    };
-
-    let time_scale_ns = mkv.info().timestamp_scale().get();
-    if start_pos_secs > 0.05 {
-        let target_units = ((start_pos_secs * 1_000_000_000.0) / time_scale_ns as f64) as u64;
-        mkv.seek(target_units)
-            .map_err(|e| format!("webm seek failed: {e:?}"))?;
-    }
-
-    let mut opus =
-        OpusDecoder::new(SAMPLE_RATE as i32, channels).map_err(|e| format!("opus init: {e:?}"))?;
-
     let frames_read = Arc::new(AtomicU64::new(0));
     let consumed_out = Arc::new(AtomicU64::new(0));
     let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -345,17 +334,74 @@ pub fn spawn_native_opus(
     let failed_worker = read_failed.clone();
     let tail_worker = stderr_tail.clone();
     let normalize = settings.normalize;
-    let skip_initial = if start_pos_secs <= 0.05 { pre_skip } else { 0 };
+    let source_owned = source.to_string();
     let target_start_ns = (start_pos_secs * 1_000_000_000.0) as u64;
 
     std::thread::Builder::new()
         .name("ode-opus-dec".to_string())
         .spawn(move || {
+            let fail = |msg: String| {
+                failed_worker.store(true, Ordering::Relaxed);
+                if let Ok(mut t) = tail_worker.lock() {
+                    *t = msg;
+                }
+            };
+
+            let reader =
+                if source_owned.starts_with("http://") || source_owned.starts_with("https://") {
+                    match HttpRangeReader::new(source_owned.clone()) {
+                        Ok(r) => MediaSource::Http(r),
+                        Err(e) => return fail(format!("http open: {e}")),
+                    }
+                } else {
+                    match std::fs::File::open(&source_owned) {
+                        Ok(f) => MediaSource::File(f),
+                        Err(e) => return fail(format!("file open: {e}")),
+                    }
+                };
+
+            let mut mkv = match MatroskaFile::open(reader) {
+                Ok(m) => m,
+                Err(e) => return fail(format!("webm open: {e:?}")),
+            };
+            let (track_num, channels, pre_skip) = {
+                let track = match mkv
+                    .tracks()
+                    .iter()
+                    .find(|t| t.track_type() == TrackType::Audio && t.codec_id() == "A_OPUS")
+                {
+                    Some(t) => t,
+                    None => {
+                        return fail("no A_OPUS audio track in WebM container".to_string());
+                    }
+                };
+                let ch = track
+                    .audio()
+                    .map(|a| a.channels().get() as usize)
+                    .unwrap_or(2);
+                let pre = parse_opus_pre_skip(track.codec_private());
+                (track.track_number().get(), ch.clamp(1, 2), pre)
+            };
+
+            let time_scale_ns = mkv.info().timestamp_scale().get();
+            if start_pos_secs > 0.05 {
+                let target_units =
+                    ((start_pos_secs * 1_000_000_000.0) / time_scale_ns as f64) as u64;
+                if let Err(e) = mkv.seek(target_units) {
+                    return fail(format!("webm seek failed: {e:?}"));
+                }
+            }
+
+            let mut opus = match OpusDecoder::new(SAMPLE_RATE as i32, channels) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("opus init: {e:?}")),
+            };
+
             let mut frame = Frame::default();
             let mut decode_buf = vec![0.0f32; MAX_OPUS_FRAME_SAMPLES * channels];
             let mut out_chunk = Vec::with_capacity(CHUNK_FRAMES * CHANNELS);
             let mut leveler = SoftLeveler::new();
-            let mut skip_left = skip_initial;
+            let mut skip_left = if start_pos_secs <= 0.05 { pre_skip } else { 0 };
 
             loop {
                 if stop_worker.load(Ordering::Relaxed) {
@@ -418,10 +464,7 @@ pub fn spawn_native_opus(
                     }
                     Ok(false) => break,
                     Err(e) => {
-                        failed_worker.store(true, Ordering::Relaxed);
-                        if let Ok(mut t) = tail_worker.lock() {
-                            *t = format!("native opus read error: {e:?}");
-                        }
+                        fail(format!("native opus read error: {e:?}"));
                         break;
                     }
                 }
@@ -500,5 +543,48 @@ mod tests {
         head.extend_from_slice(&[0u8; 7]);
         assert_eq!(parse_opus_pre_skip(Some(&head)), 312);
         assert_eq!(parse_opus_pre_skip(None), 0);
+    }
+
+    #[test]
+    fn is_retryable_range_status() {
+        for code in [403u16, 404, 410] {
+            assert!(
+                !super::is_retryable_range_status(code),
+                "status {code} should fail fast (dead signed URL)"
+            );
+        }
+        for code in [429u16, 500, 502, 503, 504] {
+            assert!(
+                super::is_retryable_range_status(code),
+                "status {code} should be retried as transient"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_native_opus_nonexistent_file_fails_cleanly_async() {
+        let dec = spawn_native_opus(
+            "/tmp/ode-definitely-missing-opus-native-test.webm",
+            0.0,
+            None,
+            &flat_settings(),
+        )
+        .expect("spawn should return immediately; open happens in background");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if dec.read_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            dec.read_failed.load(std::sync::atomic::Ordering::Relaxed),
+            "nonexistent file must report read_failed cleanly (no panic/hang)"
+        );
+        let tail = dec.stderr_tail.lock().unwrap().clone();
+        assert!(
+            tail.contains("file open") || tail.contains("webm open"),
+            "stderr_tail should explain open failure, got: {tail}"
+        );
     }
 }
