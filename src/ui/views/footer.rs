@@ -1,8 +1,9 @@
 //! Bottom player deck: scrubber, transport controls, live 12-band wave bars,
-//! shuffle/repeat, volume, and quiet status line.
+//! shuffle/repeat, volume, `[EQ]` / `[Mini]` / `[Full]` mode buttons, and an
+//! expandable EQ preset strip when `state.eq_open` is `true`.
 
 use crate::player::envelope::{render_wave_bars, ENVELOPE_BANDS};
-use crate::types::{PlayState, RepeatMode};
+use crate::types::{EqPreset, PlayState, RepeatMode};
 use crate::ui::hit::{HitMap, HitTarget};
 use crate::ui::state::{format_duration, UiState};
 use crate::ui::theme::Theme;
@@ -64,7 +65,7 @@ pub fn render_player_deck(
         );
     }
 
-    // Row 1: transport controls + song metadata + live wave bars + right controls
+    // Row 1: transport controls + song metadata + live wave bars + right controls + mode chips
     if area.height >= 2 {
         let is_playing = state.state == PlayState::Playing;
         let play_glyph = if is_playing { "❚❚" } else { "▶" };
@@ -86,12 +87,14 @@ pub fn render_player_deck(
             RepeatMode::All => "↻",
             RepeatMode::One => "①",
         };
+        let show_modes = area.width >= 106;
+        let modes_w: u16 = if show_modes { 19 } else { 0 }; // " [EQ] [Mini] [Full]"
         let wave_w = if area.width >= 96 {
             ENVELOPE_BANDS as u16 + 2
         } else {
             0
         };
-        let rw: u16 = 27 + wave_w;
+        let rw: u16 = 27 + wave_w + modes_w;
         let max_left = area.width.saturating_sub(rw + 1);
         let left_line = Line::from(vec![
             Span::raw("  "),
@@ -109,7 +112,7 @@ pub fn render_player_deck(
                 if sub.is_empty() {
                     String::new()
                 } else {
-                    format!("  ·  {}", super::truncate_chars(&sub, 28))
+                    format!("  ·  {}", super::truncate_chars(&sub, 24))
                 },
                 Style::default().fg(theme.fg_muted),
             ),
@@ -159,41 +162,104 @@ pub fn render_player_deck(
                 }),
             ));
             spans.push(Span::styled(vol, Style::default().fg(theme.fg_muted)));
-            frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(rx, ty, rw, 1));
 
             let cx = rx + wave_w;
             hits.push(Rect::new(cx, ty, 3, 1), HitTarget::Like);
             hits.push(Rect::new(cx + 3, ty, 3, 1), HitTarget::Dislike);
             hits.push(Rect::new(cx + 6, ty, 3, 1), HitTarget::Shuffle);
             hits.push(Rect::new(cx + 9, ty, 3, 1), HitTarget::Repeat);
-            if rw > wave_w + 12 {
-                hits.push(
-                    Rect::new(cx + 12, ty, rw - wave_w - 12, 1),
-                    HitTarget::Volume,
-                );
+            hits.push(Rect::new(cx + 12, ty, 5, 1), HitTarget::Volume);
+
+            if show_modes {
+                let eq_style = if state.eq_open {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg_muted)
+                };
+                let mini_style = if state.mini_mode {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg_muted)
+                };
+                let full_style = if state.fullscreen_mode {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg_muted)
+                };
+                spans.push(Span::styled(" [EQ]", eq_style));
+                spans.push(Span::styled(" [Mini]", mini_style));
+                spans.push(Span::styled(" [Full]", full_style));
+
+                let mx = cx + 18;
+                hits.push(Rect::new(mx, ty, 4, 1), HitTarget::ToggleEq);
+                hits.push(Rect::new(mx + 5, ty, 6, 1), HitTarget::ToggleMini);
+                hits.push(Rect::new(mx + 12, ty, 6, 1), HitTarget::ToggleFullscreen);
             }
+
+            frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(rx, ty, rw, 1));
         }
     }
 
-    // Row 2: quiet status / key hints
+    // Row 2: EQ preset strip when open, otherwise quiet status / key hints.
     if area.height >= 3 {
-        let (msg, color) = if let Some(m) = &state.status_message {
-            let c = if m.starts_with("ERR") || m.starts_with("Disconnected") {
-                theme.danger
-            } else {
-                theme.ok
-            };
-            (format!(" {m}"), c)
+        let row2 = Rect::new(area.x, area.y + 2, area.width, 1);
+        if state.eq_open {
+            render_eq_strip(frame, row2, state, theme, accent, hits);
         } else {
-            (
-                " b sidebar  / search  Space play/pause  l like  x skip  L lyrics  q queue  : cmd  ? help"
-                    .to_string(),
-                theme.fg_dim,
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(msg, Style::default().fg(color))),
-            Rect::new(area.x, area.y + 2, area.width, 1),
-        );
+            let (msg, color) = if let Some(m) = &state.status_message {
+                let c = if m.starts_with("ERR") || m.starts_with("Disconnected") {
+                    theme.danger
+                } else {
+                    theme.ok
+                };
+                (format!(" {m}"), c)
+            } else {
+                (
+                    " b sidebar  / search  Space play/pause  l like  E eq  M mini  F full  q queue  : cmd  ? help"
+                        .to_string(),
+                    theme.fg_dim,
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(msg, Style::default().fg(color))),
+                row2,
+            );
+        }
     }
+}
+
+fn render_eq_strip(
+    frame: &mut Frame,
+    area: Rect,
+    state: &UiState,
+    theme: &Theme,
+    accent: Color,
+    hits: &mut HitMap,
+) {
+    let mut spans = vec![Span::styled(
+        " EQ  ",
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    )];
+    let mut x = area.x + 5;
+    for (i, preset) in EqPreset::ALL.iter().enumerate() {
+        let active = i == state.eq_index;
+        let lbl = format!(" {} ", preset.as_str());
+        let w = lbl.chars().count() as u16;
+        if x + w > area.x + area.width {
+            break;
+        }
+        let style = if active {
+            Style::default()
+                .bg(accent)
+                .fg(theme.bg_base)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(theme.bg_raise).fg(theme.fg_muted)
+        };
+        spans.push(Span::styled(lbl, style));
+        spans.push(Span::raw(" "));
+        hits.push(Rect::new(x, area.y, w, 1), HitTarget::EqPreset(i));
+        x = x.saturating_add(w + 1);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }

@@ -8,6 +8,7 @@
 
 pub mod footer;
 pub mod home;
+pub mod mini;
 pub mod now_playing;
 
 use crate::types::PlayState;
@@ -46,8 +47,9 @@ fn root_regions(area: Rect, state: &UiState) -> (Rect, Option<Rect>, Rect, Rect)
     if has_banner {
         constraints.push(Constraint::Length(BANNER_H));
     }
+    let deck_h = DECK_H + u16::from(state.eq_open);
     constraints.push(Constraint::Min(1));
-    constraints.push(Constraint::Length(DECK_H));
+    constraints.push(Constraint::Length(deck_h));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -67,6 +69,13 @@ struct BodyCols {
 }
 
 fn body_cols(body: Rect, state: &UiState) -> BodyCols {
+    if state.fullscreen_mode {
+        return BodyCols {
+            sidebar: None,
+            center: body,
+            right: None,
+        };
+    }
     let can_split = body.width >= WIDE_MIN_W && body.height >= 16;
     if !can_split {
         return BodyCols {
@@ -136,11 +145,14 @@ pub fn center_stage_rect(area: Rect, state: &UiState) -> Rect {
 /// Public layout hook so `run_tui` places the hero Kitty graphics cover art
 /// inside the **Now Playing center stage** (>= 60%), with zero sidebar art.
 pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
-    if !state.show_artwork
-        || state.has_overlay()
-        || !state.session_queue_active
-        || state.tab != ActiveTab::NowPlaying
-    {
+    if !state.show_artwork || state.has_overlay() {
+        return None;
+    }
+    if state.mini_mode {
+        let r = mini::mini_cover_rect(area);
+        return (r.width > 0 && r.height > 0).then_some(r);
+    }
+    if !state.session_queue_active || state.tab != ActiveTab::NowPlaying {
         return None;
     }
     let center = center_stage_rect(area, state);
@@ -247,6 +259,11 @@ pub fn render_with_hits(frame: &mut Frame, state: &UiState, theme: &Theme, hits:
         Block::default().style(Style::default().bg(theme.bg_base).fg(theme.fg)),
         area,
     );
+
+    if state.mini_mode {
+        mini::render_mini_player(frame, area, state, theme, hits);
+        return;
+    }
 
     let (top_area, banner_area, body_area, deck_area) = root_regions(area, state);
     render_top_bar(frame, top_area, area, state, theme, hits);
@@ -1138,6 +1155,69 @@ fn render_for_you(
             );
         }
     }
+}
+
+/// Collect visible left-side artwork slots for Explore (`For You`) rows when `artwork_url` is set.
+pub fn collect_for_you_art_slots(
+    center: Rect,
+    state: &UiState,
+) -> Vec<crate::ui::art_grid::ArtSlot> {
+    if state.for_you_items.is_empty()
+        || state.for_you_loading
+        || !state.show_artwork
+        || state.has_overlay()
+    {
+        return Vec::new();
+    }
+    let pad = if center.width >= 60 { 3 } else { 1 };
+    let inner = Rect::new(
+        center.x + pad,
+        center.y + 1,
+        center.width.saturating_sub(pad * 2),
+        center.height.saturating_sub(1),
+    );
+    if inner.height < 6 || inner.width < 12 {
+        return Vec::new();
+    }
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 4,
+        inner.width,
+        inner.height.saturating_sub(4),
+    );
+    let vis = (list_area.height / 2) as usize;
+    if vis == 0 {
+        return Vec::new();
+    }
+    let selected = state
+        .for_you_cursor
+        .min(state.for_you_items.len().saturating_sub(1));
+    let offset = selected.saturating_sub(vis.saturating_sub(1));
+    let size_px = match crate::ui::kitty_art::preferred_transmit_mode() {
+        crate::ui::kitty_art::TransmitMode::LocalFile => 128,
+        crate::ui::kitty_art::TransmitMode::DirectInline => 64,
+    };
+    let mut slots = Vec::with_capacity(vis);
+    for r in 0..vis {
+        let idx = offset + r;
+        let Some(item) = state.for_you_items.get(idx) else {
+            break;
+        };
+        let Some(url) = item.artwork_url.as_deref().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let row_y = list_area.y + (r as u16) * 2;
+        if row_y + 2 > list_area.y + list_area.height {
+            break;
+        }
+        slots.push(crate::ui::art_grid::ArtSlot {
+            key: format!("explore:{idx}:{}", item.track_id),
+            url: url.to_string(),
+            rect: Rect::new(list_area.x + 1, row_y, 4, 2),
+            size_px,
+        });
+    }
+    slots
 }
 
 const BROWSE_ROW_H: u16 = 3;

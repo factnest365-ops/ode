@@ -551,11 +551,17 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
                 let full_area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
                 // Virtualized inline card art pool (Home Bento shelves and Search cards; cleared on tab switch/scroll).
-                let grid_slots = if fx.intro_active() {
+                let grid_slots = if fx.intro_active() || state.mini_mode {
                     Vec::new()
-                } else if state.tab == ActiveTab::NowPlaying && !state.session_queue_active {
+                } else if state.tab == ActiveTab::NowPlaying
+                    && !state.session_queue_active
+                    && !state.fullscreen_mode
+                {
                     let center = views::center_stage_rect(full_area, &state);
                     views::home::collect_art_slots(center, &state)
+                } else if state.tab == ActiveTab::ForYou {
+                    let center = views::center_stage_rect(full_area, &state);
+                    views::collect_for_you_art_slots(center, &state)
                 } else if state.tab == ActiveTab::Browse {
                     let center = views::center_stage_rect(full_area, &state);
                     views::collect_browse_art_slots(center, &state)
@@ -775,6 +781,33 @@ fn handle_mouse(
                     } else {
                         state.queue_drawer_open = !state.queue_drawer_open;
                         state.queue_focus = state.queue_drawer_open;
+                    }
+                }
+                HitTarget::ToggleFullscreen => {
+                    state.fullscreen_mode = !state.fullscreen_mode;
+                    if state.fullscreen_mode {
+                        state.mini_mode = false;
+                        state.tab = ActiveTab::NowPlaying;
+                    }
+                    fx.trigger_tab_transition();
+                }
+                HitTarget::ToggleMini => {
+                    state.mini_mode = !state.mini_mode;
+                    if state.mini_mode {
+                        state.fullscreen_mode = false;
+                    }
+                    fx.trigger_tab_transition();
+                }
+                HitTarget::ToggleEq => {
+                    state.eq_open = !state.eq_open;
+                }
+                HitTarget::EqPreset(idx) => {
+                    if let Some(&preset) = crate::types::EqPreset::ALL.get(idx) {
+                        state.eq_index = idx;
+                        state.eq = preset;
+                        let p = preset.as_str();
+                        spawn_human_action(paths, action_tx, "eq", json!({ "preset": p }));
+                        state.status_message = Some(format!("EQ: {p}"));
                     }
                 }
                 HitTarget::NavTab(tab) => {
@@ -1359,7 +1392,7 @@ fn handle_key(
             state.queue_focus = false;
             spawn_lyrics_refresh(state, paths, action_tx);
         }
-        KeyCode::Char('4') | KeyCode::Char('F') => {
+        KeyCode::Char('4') => {
             state.tab = ActiveTab::ForYou;
             state.queue_focus = false;
             spawn_explore_refresh(paths, action_tx);
@@ -1367,6 +1400,22 @@ fn handle_key(
                 state.for_you_loading = true;
                 spawn_for_you_refresh(paths, action_tx);
             }
+        }
+        KeyCode::Char('f') | KeyCode::Char('F') => {
+            state.fullscreen_mode = !state.fullscreen_mode;
+            if state.fullscreen_mode {
+                state.mini_mode = false;
+                state.tab = ActiveTab::NowPlaying;
+            }
+        }
+        KeyCode::Char('m') | KeyCode::Char('M') => {
+            state.mini_mode = !state.mini_mode;
+            if state.mini_mode {
+                state.fullscreen_mode = false;
+            }
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            state.eq_open = !state.eq_open;
         }
         KeyCode::Char('R') if state.tab == ActiveTab::ForYou => {
             state.for_you_loading = true;

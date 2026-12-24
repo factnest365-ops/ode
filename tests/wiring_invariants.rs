@@ -253,6 +253,16 @@ fn core_capabilities_have_production_callers() {
             &["src/player/envelope.rs"],
             "call render_wave_bars from src/ui/views/footer.rs",
         ),
+        (
+            "render_accent_gradient",
+            &["src/ui/fx.rs"],
+            "call fx::render_accent_gradient from src/ui/views/now_playing.rs and src/ui/views/mini.rs",
+        ),
+        (
+            "render_mini_player",
+            &["src/ui/views/mini.rs"],
+            "call views::mini::render_mini_player from src/ui/views.rs when state.mini_mode is true",
+        ),
     ];
 
     for (symbol, excluded, hint) in checks {
@@ -306,4 +316,16 @@ fn search_cards_do_not_regress_to_text_kind_column() {
         !views.contains("format!(\"{:<8}\", r.kind)"),
         "REGRESSION: src/ui/views.rs renders literal `format!(\"{{:<8}}\", r.kind)` in the Search artwork column. Fix: render 6x3 Kitty/Ghostty artwork via collect_browse_art_slots instead"
     );
+}
+
+#[test]
+fn sonora_mode_targets_wired_in_ui_mod() {
+    let files = load_prod_src();
+    let ui_mod = files.get("src/ui/mod.rs").expect("missing src/ui/mod.rs");
+    for target in ["ToggleFullscreen", "ToggleMini", "ToggleEq"] {
+        assert!(
+            contains_ident(ui_mod, target),
+            "ORPHANED HIT TARGET `{target}` missing in src/ui/mod.rs. Fix: handle HitTarget::{target} in src/ui/mod.rs"
+        );
+    }
 }

@@ -243,3 +243,120 @@ fn footer_renders_live_wave_bars_playing_and_frozen_paused() {
         "expected frozen wave bars {paused_wave:?} in footer"
     );
 }
+
+#[test]
+fn fullscreen_mode_renders_hero_and_synced_lyrics_with_toggle() {
+    use ode::ui::state::parse_lrc;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let s = UiState {
+        state: PlayState::Playing,
+        current: Some(sample_track()),
+        position_secs: 65.0,
+        duration_secs: Some(370.0),
+        tab: ActiveTab::NowPlaying,
+        session_queue_active: true,
+        fullscreen_mode: true,
+        synced_lyrics: parse_lrc(
+            "[00:10.00] Line one\n[01:00.00] Active lyric line\n[02:00.00] Line three",
+        ),
+        ..Default::default()
+    };
+
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let mut hits = HitMap::new();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+
+    let txt = buffer_text(&term);
+    assert!(
+        txt.contains("Get Lucky"),
+        "expected track title in fullscreen"
+    );
+    assert!(
+        txt.contains("Active lyric line"),
+        "expected synced lyrics in fullscreen split view"
+    );
+    assert!(
+        hits.find(HitTarget::ToggleFullscreen).is_some(),
+        "expected ToggleFullscreen hit target"
+    );
+}
+
+#[test]
+fn mini_mode_renders_cover_wave_and_transport_controls() {
+    use ode::ui::views::mini::mini_cover_rect;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let bands: [f32; ENVELOPE_BANDS] = [0.1, 0.3, 0.5, 0.7, 0.9, 1.0, 0.8, 0.6, 0.4, 0.2, 0.1, 0.0];
+    let expected_wave = render_wave_bars(&bands, true);
+    let s = UiState {
+        state: PlayState::Playing,
+        current: Some(sample_track()),
+        position_secs: 42.0,
+        duration_secs: Some(370.0),
+        audio_bands: bands,
+        audio_active: true,
+        mini_mode: true,
+        ..Default::default()
+    };
+
+    let area = Rect::new(0, 0, 60, 10);
+    let cover = mini_cover_rect(area);
+    assert!(cover.width >= 6 && cover.height >= 3);
+    assert_eq!(artwork_layout(area, &s), Some(cover));
+
+    let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    let mut hits = HitMap::new();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+
+    let txt = buffer_text(&term);
+    assert!(txt.contains("Get Lucky"), "expected title in mini player");
+    assert!(
+        txt.contains(&expected_wave),
+        "expected wave bars {expected_wave:?} in mini player"
+    );
+    for target in [
+        HitTarget::Prev,
+        HitTarget::Toggle,
+        HitTarget::Next,
+        HitTarget::ToggleFullscreen,
+        HitTarget::ToggleMini,
+    ] {
+        assert!(
+            hits.find(target).is_some(),
+            "missing mini-player hit target: {target:?}"
+        );
+    }
+}
+
+#[test]
+fn eq_open_registers_clickable_preset_buttons() {
+    use ode::types::EqPreset;
+
+    let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let s = UiState {
+        state: PlayState::Playing,
+        current: Some(sample_track()),
+        tab: ActiveTab::NowPlaying,
+        eq_open: true,
+        ..Default::default()
+    };
+
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let mut hits = HitMap::new();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+
+    assert!(
+        hits.find(HitTarget::ToggleEq).is_some(),
+        "missing ToggleEq button"
+    );
+    for (idx, _preset) in EqPreset::ALL.iter().enumerate() {
+        assert!(
+            hits.find(HitTarget::EqPreset(idx)).is_some(),
+            "missing EqPreset({idx}) button"
+        );
+    }
+}

@@ -327,6 +327,45 @@ pub fn extract_accent_from_png(png_path: &std::path::Path) -> (u8, u8, u8) {
     }
 }
 
+/// Paint a smooth vertical/radial atmospheric glow derived from `accent` blended
+/// gently into `base` (Sonora-style truecolor backdrop with zero harsh neon).
+pub fn render_accent_gradient(
+    buf: &mut Buffer,
+    area: Rect,
+    accent: (u8, u8, u8),
+    base: (u8, u8, u8),
+) {
+    let bounds = buf.area().intersection(area);
+    if bounds.width == 0 || bounds.height == 0 {
+        return;
+    }
+    let w = bounds.width as f32;
+    let h = bounds.height as f32;
+    let cx = bounds.x as f32 + w * 0.42;
+    let cy = bounds.y as f32 + h * 0.24;
+    let max_d = ((w * 0.72).powi(2) + (h * 0.85).powi(2)).sqrt().max(1.0);
+
+    for y in bounds.y..bounds.bottom() {
+        let vy = (y.saturating_sub(bounds.y)) as f32 / h;
+        // Fade vertically toward base so the bottom stays calm and grounded.
+        let v_falloff = (1.0 - vy).clamp(0.0, 1.0).powf(1.35);
+        for x in bounds.x..bounds.right() {
+            let dx = x as f32 - cx;
+            let dy = (y as f32 - cy) * 1.45;
+            let d = (dx * dx + dy * dy).sqrt();
+            let radial = (1.0 - (d / max_d)).clamp(0.0, 1.0).powf(1.4);
+            let k = (0.28 * v_falloff * (0.45 + 0.55 * radial)).clamp(0.0, 0.28);
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_bg(Color::Rgb(
+                    lerp_u8(base.0, accent.0, k),
+                    lerp_u8(base.1, accent.1, k),
+                    lerp_u8(base.2, accent.2, k),
+                ));
+            }
+        }
+    }
+}
+
 fn cell_hash(x: u16, y: u16) -> f32 {
     let mut n = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
@@ -416,5 +455,24 @@ mod tests {
         rgb.extend_from_slice(&[20, 200, 240]);
         let (r, g, b) = extract_accent_rgb(&rgb);
         assert!(r > 180 && g < 80 && b > 100);
+    }
+
+    #[test]
+    fn render_accent_gradient_blends_top_and_fades_bottom() {
+        let area = Rect::new(0, 0, 40, 16);
+        let mut buf = Buffer::empty(area);
+        let accent = (200, 80, 160);
+        let base = (12, 14, 18);
+        render_accent_gradient(&mut buf, area, accent, base);
+
+        let top_bg = buf.cell((16, 2)).map(|c| c.bg);
+        let bot_bg = buf.cell((39, 15)).map(|c| c.bg);
+        match (top_bg, bot_bg) {
+            (Some(Color::Rgb(tr, _, tb)), Some(Color::Rgb(br, _, bb))) => {
+                assert!(tr > base.0 && tb > base.2, "top should glow toward accent");
+                assert!(tr > br && tb >= bb, "bottom should fade closer to base");
+            }
+            other => panic!("expected RGB gradient cells, got {other:?}"),
+        }
     }
 }
