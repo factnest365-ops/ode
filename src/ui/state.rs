@@ -415,6 +415,7 @@ pub struct UiState {
     pub search_filter: SearchFilterChip,
     pub home_shelves: Vec<HomeShelf>,
     pub home_scroll: usize,
+    pub explore_shelves: Vec<HomeShelf>,
     pub session_queue_active: bool,
     pub audio_bands: [f32; ENVELOPE_BANDS],
     pub audio_active: bool,
@@ -482,6 +483,7 @@ impl Default for UiState {
             search_filter: SearchFilterChip::All,
             home_shelves: Vec::new(),
             home_scroll: 0,
+            explore_shelves: Vec::new(),
             session_queue_active: false,
             audio_bands: [0.0; ENVELOPE_BANDS],
             audio_active: false,
@@ -546,6 +548,7 @@ impl UiState {
         if let Some(eq) = data.get("eq").and_then(Value::as_str) {
             if let Some(p) = EqPreset::parse(eq) {
                 self.eq = p;
+                self.eq_index = EqPreset::ALL.iter().position(|x| *x == p).unwrap_or(0);
             }
         }
         if let Some(n) = data.get("normalize").and_then(Value::as_bool) {
@@ -577,11 +580,16 @@ impl UiState {
             self.audio_active = act;
         }
         if let Some(cur) = data.get("current") {
+            let prev_id = self.current.as_ref().map(|c| c.track.id.clone());
             if cur.is_null() {
                 self.current = None;
                 self.duration_secs = None;
                 self.position_secs = 0.0;
+                self.liked_current = false;
             } else if let Ok(item) = serde_json::from_value::<QueueItem>(cur.clone()) {
+                if prev_id.as_deref() != Some(item.track.id.as_str()) {
+                    self.liked_current = false;
+                }
                 self.duration_secs = self
                     .duration_secs
                     .or_else(|| item.track.duration_secs.map(|d| d as f64));
@@ -619,6 +627,10 @@ impl UiState {
                     .unwrap_or(0.0);
                 if let Some(track_val) = data.get("track") {
                     if let Ok(track) = serde_json::from_value::<Track>(track_val.clone()) {
+                        let prev_id = self.current.as_ref().map(|c| c.track.id.as_str());
+                        if prev_id != Some(track.id.as_str()) {
+                            self.liked_current = false;
+                        }
                         self.duration_secs = track.duration_secs.map(|d| d as f64);
                         let item_id = data.get("item_id").and_then(Value::as_i64).unwrap_or(0);
                         self.current = Some(QueueItem {
@@ -694,8 +706,85 @@ impl UiState {
         Some(idx)
     }
 
+    /// Populate `browse_results` from a `search` RPC `data` payload.
+    /// Accepts `"title"` (Track/Album/Playlist) or `"name"` (Artist).
+    pub fn apply_search_results(&mut self, data: &Value) {
+        if let Some(arr) = data.get("items").and_then(Value::as_array) {
+            self.browse_results = arr
+                .iter()
+                .filter_map(|it| {
+                    Some(BrowseResult {
+                        kind: it.get("kind")?.as_str()?.to_string(),
+                        id: it
+                            .get("source_id")
+                            .or_else(|| it.get("browse_id"))?
+                            .as_str()?
+                            .to_string(),
+                        title: it
+                            .get("title")
+                            .or_else(|| it.get("name"))?
+                            .as_str()?
+                            .to_string(),
+                        subtitle: it
+                            .get("artist")
+                            .or_else(|| it.get("subtitle"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        artwork_url: it
+                            .get("artwork_url")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_string()),
+                    })
+                })
+                .collect();
+            self.browse_cursor = 0;
+            self.status_message = Some(format!("Found {} results", self.browse_results.len()));
+        }
+    }
+
+    /// Populate `active_playlist` from a `browse.playlist`, `browse.album`, or `browse.artist` RPC payload.
+    pub fn apply_browse_page(&mut self, method: &str, data: &Value) {
+        let name = data
+            .get("title")
+            .or_else(|| data.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(match method {
+                "browse.album" => "Album",
+                "browse.artist" => "Artist",
+                _ => "Playlist",
+            })
+            .to_string();
+        let arr = data
+            .get("tracks")
+            .or_else(|| data.get("top_tracks"))
+            .or_else(|| data.get("items"))
+            .and_then(Value::as_array);
+        let tracks = arr
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(crate::ui::rpc::parse_playlist_track)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.active_playlist = Some(ActivePlaylist {
+            id: 0,
+            name: name.clone(),
+            tracks,
+        });
+        self.active_playlist_cursor = 0;
+        self.tab = ActiveTab::Playlist;
+        self.queue_focus = false;
+        self.status_message = Some(format!("Opened: {name}"));
+    }
+
     pub fn has_overlay(&self) -> bool {
-        self.inspect_proposal || self.palette_open || self.help_open || self.queue_drawer_open
+        self.inspect_proposal
+            || self.palette_open
+            || self.help_open
+            || self.queue_drawer_open
+            || self.creating_playlist
     }
 
     /// Cover art URL to display in the sidebar hero slot for the active tab:

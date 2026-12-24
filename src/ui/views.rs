@@ -41,13 +41,18 @@ fn right_panel_width(area: Rect) -> u16 {
     }
 }
 
+/// Total height of the bottom player deck (grows by 1 row when the EQ strip is expanded).
+pub fn deck_height(state: &UiState) -> u16 {
+    DECK_H + u16::from(state.eq_open)
+}
+
 fn root_regions(area: Rect, state: &UiState) -> (Rect, Option<Rect>, Rect, Rect) {
     let has_banner = !state.pending_proposals.is_empty();
     let mut constraints = vec![Constraint::Length(TOP_BAR_H)];
     if has_banner {
         constraints.push(Constraint::Length(BANNER_H));
     }
-    let deck_h = DECK_H + u16::from(state.eq_open);
+    let deck_h = deck_height(state);
     constraints.push(Constraint::Min(1));
     constraints.push(Constraint::Length(deck_h));
 
@@ -159,7 +164,11 @@ pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
     if center.width < 12 || center.height < 6 {
         return None;
     }
-    Some(now_playing::hero_cover_rect(center))
+    if state.fullscreen_mode && center.width >= 56 {
+        Some(now_playing::fullscreen_hero_rect(center))
+    } else {
+        Some(now_playing::hero_cover_rect(center))
+    }
 }
 
 /// Exact timeline scrubber rect inside the bottom player deck for mouse click-to-seek.
@@ -174,72 +183,6 @@ pub fn progress_bar_rect(area: Rect, state: &UiState) -> Option<Rect> {
     let w = deck.width.saturating_sub(left_pad + right_pad);
     if w >= 6 {
         Some(Rect::new(deck.x + left_pad, deck.y, w, 1))
-    } else {
-        None
-    }
-}
-
-/// Hit-test the hamburger button (`≡`) at top-left.
-pub fn hamburger_hit(col: u16, row: u16) -> bool {
-    row == 0 && col <= 4
-}
-
-/// Hit-test the persistent top search bar.
-pub fn search_bar_hit(area: Rect, col: u16, row: u16) -> bool {
-    if row != 0 || area.width < 50 {
-        return false;
-    }
-    let start = 11u16;
-    let end = area.width.saturating_sub(24);
-    col >= start && col < end
-}
-
-/// Hit-test top-bar navigation (kept for narrow/test compatibility).
-pub fn top_bar_tab_at(area: Rect, _state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
-    if row != 0 || !is_wide_layout(area) {
-        return None;
-    }
-    if (4..=9).contains(&col) {
-        return Some(ActiveTab::NowPlaying);
-    }
-    None
-}
-
-/// Hit-test left sidebar primary nav items (`Home`, `Explore`, `Library`).
-pub fn sidebar_nav_hit(area: Rect, state: &UiState, col: u16, row: u16) -> Option<ActiveTab> {
-    if !is_wide_layout(area) || !state.sidebar_open {
-        return None;
-    }
-    let (_, _, body, _) = root_regions(area, state);
-    let cols = body_cols(body, state);
-    let sb = cols.sidebar?;
-    if col < sb.x || col >= sb.x + sb.width {
-        return None;
-    }
-    match row.checked_sub(sb.y + 1) {
-        Some(0) => Some(ActiveTab::NowPlaying),
-        Some(1) => Some(ActiveTab::ForYou),
-        Some(2) => Some(ActiveTab::Library),
-        _ => None,
-    }
-}
-
-/// Hit-test right panel header tabs (`Up Next` | `Lyrics`).
-pub fn right_tab_hit(area: Rect, state: &UiState, col: u16, row: u16) -> Option<RightTab> {
-    if !is_wide_layout(area) || !state.queue_rail_open {
-        return None;
-    }
-    let (_, _, body, _) = root_regions(area, state);
-    let cols = body_cols(body, state);
-    let rp = cols.right?;
-    if row != rp.y || col < rp.x + 2 || col >= rp.x + rp.width {
-        return None;
-    }
-    let rel = col - (rp.x + 2);
-    if rel <= 8 {
-        Some(RightTab::UpNext)
-    } else if (10..=18).contains(&rel) {
-        Some(RightTab::Lyrics)
     } else {
         None
     }
@@ -1581,12 +1524,22 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
     if inner.height < 3 {
         return;
     }
+    let mut meta_parts = vec!["   u undo".to_string()];
+    if let Some(rss) = state.rss_kb {
+        meta_parts.push(format!("{:.1} MB", rss as f64 / 1024.0));
+    }
+    if let Some(mood) = state.active_mood.as_deref() {
+        meta_parts.push(format!("mood:{mood}"));
+    }
+    if let Some(seed) = state.active_radio_seed.as_deref() {
+        meta_parts.push(format!("radio:{seed}"));
+    }
     let hdr = Line::from(vec![
         Span::styled(
             "Activity",
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("   u undo", Style::default().fg(theme.fg_dim)),
+        Span::styled(meta_parts.join(" · "), Style::default().fg(theme.fg_dim)),
     ]);
     frame.render_widget(
         Paragraph::new(hdr),

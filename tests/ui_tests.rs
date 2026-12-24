@@ -310,18 +310,20 @@ fn progress_bar_rect_tracks_now_playing_and_hides_on_overlay() {
 
 #[test]
 fn top_bar_tab_hit_test_and_extreme_sizes_never_panic() {
-    use ode::ui::views::top_bar_tab_at;
-    use ratatui::layout::Rect;
+    use ode::ui::hit::{HitMap, HitTarget};
+    use ode::ui::render_with_hits;
 
     let mut s = sample_state();
     s.tab = ActiveTab::NowPlaying;
-    assert_eq!(
-        top_bar_tab_at(Rect::new(0, 0, 120, 40), &s, 6, 0),
-        Some(ActiveTab::NowPlaying)
-    );
-    assert!(top_bar_tab_at(Rect::new(0, 0, 80, 24), &s, 6, 0).is_none());
-
     let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
+    let mut hits = HitMap::new();
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+        .unwrap();
+    assert!(hits
+        .find(HitTarget::NavTab(ActiveTab::NowPlaying))
+        .is_some());
+
     for (w, h) in [(30, 10), (40, 12), (60, 18), (80, 24), (240, 70)] {
         for tab in ActiveTab::ALL {
             let mut st = sample_state();
@@ -528,4 +530,115 @@ fn home_view_has_no_box_soup_corners() {
             "home should not contain box-drawing char {banned:?}"
         );
     }
+}
+
+#[test]
+fn regression_fixes_browse_artist_fullscreen_eq_like_explore_and_overlay() {
+    use ode::types::EqPreset;
+    use ode::ui::rpc::{apply_action_outcome, ActionOutcome};
+    use ode::ui::views::{artwork_layout, center_stage_rect, deck_height, now_playing};
+    use ratatui::layout::Rect;
+    use serde_json::json;
+
+    // 1. Search preserves Artist results that serialize `name` instead of `title`.
+    let mut st = sample_state();
+    st.apply_search_results(&json!({
+        "items": [
+            {"kind": "artist", "browse_id": "UC123", "name": "Daft Punk", "subtitle": "Artist"}
+        ]
+    }));
+    assert_eq!(st.browse_results.len(), 1);
+    assert_eq!(st.browse_results[0].title, "Daft Punk");
+
+    // 2. browse.playlist / browse.album / browse.artist open ActivePlaylist view.
+    apply_action_outcome(
+        &mut st,
+        ActionOutcome {
+            method: "browse.artist".to_string(),
+            resp: Ok(json!({
+                "ok": true,
+                "data": {
+                    "browse_id": "UC123",
+                    "name": "Daft Punk",
+                    "top_tracks": [{"id": "yt:abc", "source_id": "abc", "title": "Voyager", "artist": "Daft Punk"}]
+                }
+            })),
+        },
+    );
+    assert_eq!(st.tab, ActiveTab::Playlist);
+    assert_eq!(st.active_playlist.as_ref().unwrap().name, "Daft Punk");
+    assert_eq!(st.active_playlist.as_ref().unwrap().tracks.len(), 1);
+
+    // 3. Fullscreen artwork_layout uses left-split fullscreen_hero_rect (never overlaps lyrics).
+    st.tab = ActiveTab::NowPlaying;
+    st.session_queue_active = true;
+    st.fullscreen_mode = true;
+    let area = Rect::new(0, 0, 140, 44);
+    let center = center_stage_rect(area, &st);
+    assert_eq!(
+        artwork_layout(area, &st),
+        Some(now_playing::fullscreen_hero_rect(center))
+    );
+
+    // 4. apply_status syncs eq_index with eq.
+    st.apply_status(&json!({"eq": "bass"}));
+    assert_eq!(st.eq, EqPreset::Bass);
+    assert_eq!(
+        st.eq_index,
+        EqPreset::ALL
+            .iter()
+            .position(|p| *p == EqPreset::Bass)
+            .unwrap()
+    );
+
+    // 5. taste.like sets liked_current, taste.dislike clears it, track change resets it.
+    apply_action_outcome(
+        &mut st,
+        ActionOutcome {
+            method: "taste.like".to_string(),
+            resp: Ok(json!({"ok": true, "data": {"title": "Voyager"}})),
+        },
+    );
+    assert!(st.liked_current);
+    apply_action_outcome(
+        &mut st,
+        ActionOutcome {
+            method: "taste.dislike".to_string(),
+            resp: Ok(json!({"ok": true, "data": {"title": "Voyager", "pivot_needed": false}})),
+        },
+    );
+    assert!(!st.liked_current);
+
+    // 6. explore does NOT overwrite home_shelves.
+    apply_action_outcome(
+        &mut st,
+        ActionOutcome {
+            method: "home".to_string(),
+            resp: Ok(json!({
+                "ok": true,
+                "data": {"shelves": [{"kind": "listen_again", "title": "Listen again", "items": []}]}
+            })),
+        },
+    );
+    apply_action_outcome(
+        &mut st,
+        ActionOutcome {
+            method: "explore".to_string(),
+            resp: Ok(json!({
+                "ok": true,
+                "data": {"shelves": [{"kind": "other", "title": "Explore shelf", "items": []}]}
+            })),
+        },
+    );
+    assert_eq!(st.home_shelves.len(), 1);
+    assert_eq!(st.home_shelves[0].title, "Listen again");
+    assert_eq!(st.explore_shelves.len(), 1);
+    assert_eq!(st.explore_shelves[0].title, "Explore shelf");
+
+    // 7. creating_playlist counts as an overlay and deck_height grows when eq_open is true.
+    st.creating_playlist = true;
+    assert!(st.has_overlay());
+    assert_eq!(deck_height(&st), 3);
+    st.eq_open = true;
+    assert_eq!(deck_height(&st), 4);
 }

@@ -45,3 +45,5 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
   - Measure RSS with `ps -o pid=,rss=,vsz=,command=` and `footprint <pid>` for any runtime/playback change.
+- **Anti-regression wiring gate:** keep `tests/wiring_invariants.rs` green in `.githooks/pre-commit` and CI; add a new assertion whenever a feature is found unwired or an IPC param mismatches.
+- **Recommendation integrity:** treat YT Music as a bootstrap/candidate source only; keep `yt_bootstrap` out of real-event thresholds and never boost affinities for unplayed cards.

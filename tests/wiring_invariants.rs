@@ -299,21 +299,67 @@ fn core_capabilities_have_production_callers() {
 #[test]
 fn home_and_explore_rpc_wired_in_ui_and_daemon() {
     let files = load_prod_src();
-    let ui_mod = files.get("src/ui/mod.rs").expect("missing src/ui/mod.rs");
+    let ui_rpc = files.get("src/ui/rpc.rs").expect("missing src/ui/rpc.rs");
     let server = files
         .get("src/daemon/server.rs")
         .expect("missing src/daemon/server.rs");
 
     for action in ["\"home\"", "\"explore\""] {
         assert!(
-            ui_mod.contains(action),
-            "ORPHANED RPC ACTION {action} missing in src/ui/mod.rs. Fix: fetch and handle {action} ActionOutcome in src/ui/mod.rs"
+            ui_rpc.contains(action),
+            "ORPHANED RPC ACTION {action} missing in src/ui/rpc.rs. Fix: fetch and handle {action} ActionOutcome in src/ui/rpc.rs"
         );
         assert!(
             server.contains(action),
             "ORPHANED RPC ACTION {action} missing in src/daemon/server.rs. Fix: add {action} handler in src/daemon/server.rs"
         );
     }
+}
+
+#[test]
+fn audit_regression_gates_stay_wired() {
+    let files = load_prod_src();
+    let ui_rpc = files.get("src/ui/rpc.rs").expect("missing src/ui/rpc.rs");
+    let ui_mod = files.get("src/ui/mod.rs").expect("missing src/ui/mod.rs");
+    let state = files
+        .get("src/ui/state.rs")
+        .expect("missing src/ui/state.rs");
+    let views = files
+        .get("src/ui/views.rs")
+        .expect("missing src/ui/views.rs");
+
+    assert!(
+        contains_ident(ui_rpc, "apply_browse_page") && contains_ident(state, "apply_browse_page"),
+        "REGRESSION: browse.playlist/album/artist outcomes must dispatch to UiState::apply_browse_page"
+    );
+    assert!(
+        contains_ident(ui_rpc, "apply_search_results") && state.contains("\"name\""),
+        "REGRESSION: search parser must read `name` for SearchItem::Artist"
+    );
+    assert!(
+        contains_ident(views, "fullscreen_hero_rect"),
+        "REGRESSION: artwork_layout must use fullscreen_hero_rect when fullscreen_mode is active"
+    );
+    assert!(
+        ui_rpc.contains("liked_current = true"),
+        "REGRESSION: taste.like must update state.liked_current"
+    );
+    assert!(
+        ui_rpc.contains("explore_shelves"),
+        "REGRESSION: explore responses must write explore_shelves, never overwrite home_shelves"
+    );
+    assert!(
+        contains_ident(ui_mod, "deck_height"),
+        "REGRESSION: handle_mouse must use views::deck_height instead of hardcoded 3"
+    );
+    assert!(
+        views.contains("pub fn deck_height"),
+        "REGRESSION: views.rs must expose deck_height as single source of truth"
+    );
+    assert!(
+        !views.contains("pub fn hamburger_hit") && !views.contains("pub fn sidebar_nav_hit"),
+        "REGRESSION: legacy duplicate hit-test helpers must not return alongside HitMap"
+    );
 }
 
 #[test]

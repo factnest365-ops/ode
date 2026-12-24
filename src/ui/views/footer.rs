@@ -136,10 +136,12 @@ pub fn render_player_deck(
             };
             let mut spans = Vec::new();
             if wave_w > 0 {
-                let wave = render_wave_bars(&state.audio_bands, is_playing);
+                let wave_live = is_playing
+                    && (state.audio_active || state.audio_bands.iter().any(|&b| b > 0.01));
+                let wave = render_wave_bars(&state.audio_bands, wave_live);
                 spans.push(Span::styled(
                     wave,
-                    Style::default().fg(if is_playing { accent } else { theme.fg_dim }),
+                    Style::default().fg(if wave_live { accent } else { theme.fg_dim }),
                 ));
                 spans.push(Span::raw("  "));
             }
