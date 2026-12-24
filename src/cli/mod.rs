@@ -33,9 +33,9 @@ struct Global {
     timeout_ms: u64,
 }
 
-struct ClientError {
+pub(crate) struct ClientError {
     code: String,
-    message: String,
+    pub(crate) message: String,
     retryable: bool,
 }
 
@@ -204,7 +204,7 @@ fn spawn_daemon(paths: &Paths, extra_args: &[String]) -> Result<(), ClientError>
 
 /// Connect, spawning the daemon (detached) if the socket is missing/stale.
 /// Waits up to `timeout_ms` for readiness.
-fn connect_waking(
+pub(crate) fn connect_waking(
     paths: &Paths,
     timeout_ms: u64,
     extra_args: &[String],

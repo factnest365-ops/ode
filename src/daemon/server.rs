@@ -606,8 +606,11 @@ impl Reducer {
             return;
         }
 
-        // Cold path: resolve via yt-dlp on a background thread so pause/vol/seek/status/F8 stay instant!
+        // Cold path: stop any prior ended/playing decoder immediately so tick()
+        // cannot fire a stale EOF cascade while resolving via yt-dlp on a
+        // background thread (keeps pause/vol/seek/status/F8 instant!).
         self.cancel_pending_load("superseded by newer track request");
+        self.backend.stop();
         self.app.set_current(Some(item.item_id), pos);
         if is_retry {
             self.app.current_retried = true;
@@ -1083,49 +1086,51 @@ impl Reducer {
         }
 
         if self.app.state == PlayState::Playing {
-            self.app.position_secs = self.backend.position_secs();
-            if self.backend.take_promotion() {
-                self.finish_history(1.0, false);
-                let next_id = self
-                    .pending_next
-                    .take()
-                    .map(|p| p.item_id)
-                    .or(self.app.current_item_id);
-                self.app.set_current(next_id, 0.0);
-                self.app.state = PlayState::Playing;
-                self.start_history();
-                self.pending_next = None;
-                self.prefetched_for = None;
-                self.persist();
-                if let Some(item) = self.app.current_item() {
-                    let item = item.clone();
-                    self.np_tx.send(NowPlayingUpdate::Metadata {
-                        title: item.track.title.clone(),
-                        artist: item.track.artist.clone(),
-                        album: item.track.album.clone(),
-                        duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
-                        cover_url: item.track.artwork_url.clone(),
-                    });
-                    self.np_tx.send(NowPlayingUpdate::Playback {
-                        playing: true,
-                        pos_secs: Some(0.0),
-                    });
-                    self.emit(
-                        "track_changed",
-                        json!({
-                            "item_id": item.item_id,
-                            "track": Self::track_json(&item.track),
-                            "position_secs": 0.0,
-                        }),
-                    );
+            if self.pending_load.is_none() {
+                self.app.position_secs = self.backend.position_secs();
+                if self.backend.take_promotion() {
+                    self.finish_history(1.0, false);
+                    let next_id = self
+                        .pending_next
+                        .take()
+                        .map(|p| p.item_id)
+                        .or(self.app.current_item_id);
+                    self.app.set_current(next_id, 0.0);
+                    self.app.state = PlayState::Playing;
+                    self.start_history();
+                    self.pending_next = None;
+                    self.prefetched_for = None;
+                    self.persist();
+                    if let Some(item) = self.app.current_item() {
+                        let item = item.clone();
+                        self.np_tx.send(NowPlayingUpdate::Metadata {
+                            title: item.track.title.clone(),
+                            artist: item.track.artist.clone(),
+                            album: item.track.album.clone(),
+                            duration_secs: item.track.duration_secs.map(|d| d.max(0) as u64),
+                            cover_url: item.track.artwork_url.clone(),
+                        });
+                        self.np_tx.send(NowPlayingUpdate::Playback {
+                            playing: true,
+                            pos_secs: Some(0.0),
+                        });
+                        self.emit(
+                            "track_changed",
+                            json!({
+                                "item_id": item.item_id,
+                                "track": Self::track_json(&item.track),
+                                "position_secs": 0.0,
+                            }),
+                        );
+                    }
+                    self.emit_state();
+                } else if let Some(msg) = self.backend.take_error() {
+                    self.handle_playback_error(msg);
+                } else if self.backend.is_ended() {
+                    self.handle_eof();
+                } else {
+                    self.maybe_prefetch();
                 }
-                self.emit_state();
-            } else if let Some(msg) = self.backend.take_error() {
-                self.handle_playback_error(msg);
-            } else if self.backend.is_ended() {
-                self.handle_eof();
-            } else {
-                self.maybe_prefetch();
             }
 
             if self.hub.subscriber_count() > 0

@@ -26,8 +26,8 @@ impl SocketClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let mut stream = UnixStream::connect(self.paths.socket_path())
-            .map_err(|e| format!("cannot connect to oded socket: {e}"))?;
+        let mut stream = crate::cli::connect_waking(&self.paths, 5_000, &[])
+            .map_err(|e| format!("cannot connect to oded socket: {}", e.message))?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let req = json!({ "method": method, "params": params });
