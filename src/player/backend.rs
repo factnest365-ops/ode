@@ -70,4 +70,8 @@ pub trait AudioBackend: Send {
     /// Decoder failure (exited with no frames + stderr text), consumed once.
     fn take_error(&mut self) -> Option<String>;
     fn child_pids(&self) -> Vec<i32>;
+    /// Current 12-band audio energy snapshot for UI meters/waveforms.
+    fn envelope(&self) -> crate::player::envelope::AudioEnvelope {
+        crate::player::envelope::AudioEnvelope::default()
+    }
 }

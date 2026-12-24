@@ -3,18 +3,21 @@
 //!
 //! Shell anatomy (wide `>= 110×28`):
 //!   Top bar (2):    ≡ Ode   [ / Search songs, artists, or Spotify URL ]   ● ON AIR   Queue ›
-//!   Body (min):     Left Sidebar (22, collapsible w/ ≡/b) │ Center Stage │ Right Panel (Up Next | Lyrics)
-//!                   (cover art hero docked in bottom of Left Sidebar)
-//!   Bottom deck (3): Full-width timeline scrubber + transport controls (⏮ ▶/❚❚ ⏭, track, ♥ ✕ ⇆ ↻ 80%)
+//!   Body (min):     Left Sidebar (22, collapsible w/ ≡/b, zero art) │ Center Stage │ Right Panel (when session queue active)
+//!   Bottom deck (3): Full-width timeline scrubber + transport controls + live 12-band wave bars
+
+pub mod footer;
+pub mod home;
+pub mod now_playing;
 
 use crate::types::PlayState;
 use crate::ui::hit::{HitMap, HitTarget};
-use crate::ui::state::{format_duration, ActiveTab, RightTab, UiState, MOOD_CHIPS};
-use crate::ui::theme::{origin_label, play_state_lamp, Theme};
+use crate::ui::state::{format_duration, ActiveTab, RightTab, SearchFilterChip, UiState};
+use crate::ui::theme::{play_state_lamp, Theme};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 const WIDE_MIN_W: u16 = 110;
@@ -73,7 +76,8 @@ fn body_cols(body: Rect, state: &UiState) -> BodyCols {
         };
     }
     let show_sidebar = state.sidebar_open;
-    let show_right = state.queue_rail_open && state.tab != ActiveTab::Queue;
+    let show_right =
+        state.queue_rail_open && state.session_queue_active && state.tab != ActiveTab::Queue;
 
     match (show_sidebar, show_right) {
         (true, true) => {
@@ -123,29 +127,27 @@ fn body_cols(body: Rect, state: &UiState) -> BodyCols {
     }
 }
 
-fn sidebar_art_rect(sidebar: Rect) -> Option<Rect> {
-    if sidebar.width < 16 || sidebar.height < 22 {
-        return None;
-    }
-    let cols = (sidebar.width.saturating_sub(3)).min(18);
-    let cols = if cols % 2 == 1 { cols - 1 } else { cols };
-    let rows = (cols / 2).clamp(7, 9);
-    let y = (sidebar.y + sidebar.height).saturating_sub(rows + 1);
-    if y <= sidebar.y + 10 {
-        return None;
-    }
-    Some(Rect::new(sidebar.x + 1, y, cols, rows))
+/// Center stage bounds for art-slot virtualization (`views::home::collect_art_slots`).
+pub fn center_stage_rect(area: Rect, state: &UiState) -> Rect {
+    let (_, _, body, _) = root_regions(area, state);
+    body_cols(body, state).center
 }
 
-/// Public layout hook so `run_tui` places the Kitty graphics cover art cleanly
-/// inside the **left sidebar** (when open & wide), hiding it under overlays.
+/// Public layout hook so `run_tui` places the hero Kitty graphics cover art
+/// inside the **Now Playing center stage** (>= 60%), with zero sidebar art.
 pub fn artwork_layout(area: Rect, state: &UiState) -> Option<Rect> {
-    if !state.show_artwork || state.has_overlay() || !is_wide_layout(area) {
+    if !state.show_artwork
+        || state.has_overlay()
+        || !state.session_queue_active
+        || state.tab != ActiveTab::NowPlaying
+    {
         return None;
     }
-    let (_, _, body, _) = root_regions(area, state);
-    let cols = body_cols(body, state);
-    sidebar_art_rect(cols.sidebar?)
+    let center = center_stage_rect(area, state);
+    if center.width < 12 || center.height < 6 {
+        return None;
+    }
+    Some(now_playing::hero_cover_rect(center))
 }
 
 /// Exact timeline scrubber rect inside the bottom player deck for mouse click-to-seek.
@@ -265,7 +267,7 @@ pub fn render_with_hits(frame: &mut Frame, state: &UiState, theme: &Theme, hits:
         render_queue_drawer(frame, body_area, state, theme, hits);
     }
 
-    render_player_deck(frame, deck_area, state, theme, hits);
+    footer::render_player_deck(frame, deck_area, state, theme, hits);
 
     if state.inspect_proposal {
         hits.push(area, HitTarget::OverlayClose);
@@ -413,7 +415,7 @@ fn render_top_bar(
     }
 }
 
-fn render_hairline(frame: &mut Frame, area: Rect, theme: &Theme) {
+pub(crate) fn render_hairline(frame: &mut Frame, area: Rect, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -510,11 +512,9 @@ fn render_sidebar(
         );
         y += 1;
     }
-    let art_top = sidebar_art_rect(area)
-        .map(|r| r.y.saturating_sub(1))
-        .unwrap_or(area.y + area.height);
+    let bottom_y = area.y + area.height;
     for pl in &state.sidebar_playlists {
-        if y >= art_top {
+        if y >= bottom_y {
             break;
         }
         let name = truncate_chars(&pl.name, inner_w.saturating_sub(3) as usize);
@@ -529,7 +529,7 @@ fn render_sidebar(
         hits.push(pl_rect, HitTarget::Playlist(pl.id));
         y += 1;
     }
-    if y < art_top {
+    if y < bottom_y {
         let new_rect = Rect::new(inner_x, y, inner_w, 1);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -539,11 +539,6 @@ fn render_sidebar(
             new_rect,
         );
         hits.push(new_rect, HitTarget::NewPlaylist);
-    }
-
-    // Cover art hero docked cleanly at the bottom of the left sidebar!
-    if let Some(art) = sidebar_art_rect(area) {
-        render_art_placeholder(frame, art, state, theme);
     }
 }
 
@@ -602,7 +597,7 @@ fn render_approval_banner(frame: &mut Frame, area: Rect, state: &UiState, theme:
 fn render_center_stage(
     frame: &mut Frame,
     area: Rect,
-    wide: bool,
+    _wide: bool,
     state: &UiState,
     theme: &Theme,
     hits: &mut HitMap,
@@ -612,7 +607,10 @@ fn render_center_stage(
         area,
     );
     match state.tab {
-        ActiveTab::NowPlaying => render_home(frame, area, wide, state, theme, hits),
+        ActiveTab::NowPlaying if state.session_queue_active => {
+            now_playing::render_now_playing(frame, area, state, theme, hits)
+        }
+        ActiveTab::NowPlaying => home::render_home(frame, area, state, theme, hits),
         ActiveTab::Queue => render_queue_list(frame, area, state, theme, true, hits),
         ActiveTab::Lyrics => render_lyrics(frame, area, state, theme, true),
         ActiveTab::ForYou => render_for_you(frame, area, state, theme, hits),
@@ -620,363 +618,6 @@ fn render_center_stage(
         ActiveTab::Library => render_library(frame, area, state, theme, hits),
         ActiveTab::Activity => render_activity(frame, area, state, theme),
         ActiveTab::Playlist => render_playlist(frame, area, state, theme, hits),
-    }
-}
-
-fn render_mood_chips(
-    frame: &mut Frame,
-    area: Rect,
-    state: &UiState,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    let mut spans = Vec::new();
-    let mut x = area.x;
-    for (idx, label) in MOOD_CHIPS.iter().enumerate() {
-        let active = idx == state.active_mood_chip;
-        let style = if active {
-            Style::default()
-                .bg(theme.bg_raise)
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(theme.bg_panel).fg(theme.fg_muted)
-        };
-        let chip_txt = format!(" {label} ");
-        let cw = chip_txt.chars().count() as u16;
-        if x + cw <= area.x + area.width {
-            hits.push(Rect::new(x, area.y, cw, 1), HitTarget::MoodChip(idx));
-        }
-        x = x.saturating_add(cw + 1);
-        spans.push(Span::styled(chip_txt, style));
-        spans.push(Span::raw(" "));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_home(
-    frame: &mut Frame,
-    area: Rect,
-    _wide: bool,
-    state: &UiState,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    let pad = if area.width >= 60 { 3 } else { 1 };
-    let inner = Rect::new(
-        area.x + pad,
-        area.y + 1,
-        area.width.saturating_sub(pad * 2),
-        area.height.saturating_sub(1),
-    );
-    if inner.height < 4 || inner.width < 16 {
-        return;
-    }
-
-    let mut y = inner.y;
-    // Row 0: Mood chips (YouTube Music style)
-    render_mood_chips(
-        frame,
-        Rect::new(inner.x, y, inner.width, 1),
-        state,
-        theme,
-        hits,
-    );
-    y += 2;
-
-    // Now playing quick strip when sidebar is closed or screen narrow
-    if !state.sidebar_open || area.width < WIDE_MIN_W {
-        if let Some(cur) = &state.current {
-            if y < inner.y + inner.height {
-                let artist = cur.track.artist.as_deref().unwrap_or("");
-                let line = Line::from(vec![
-                    Span::styled("▶ ", Style::default().fg(theme.accent)),
-                    Span::styled(
-                        cur.track.title.clone(),
-                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if artist.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  ·  {artist}")
-                        },
-                        Style::default().fg(theme.fg_muted),
-                    ),
-                ]);
-                frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, inner.width, 1));
-                y += 2;
-            }
-        }
-    }
-
-    // Section: Quick Picks / Recommended For You
-    if y >= inner.y + inner.height {
-        return;
-    }
-    let ctx = state
-        .for_you_context
-        .as_deref()
-        .unwrap_or("personalized · local taste");
-    let hdr = Line::from(vec![
-        Span::styled(
-            "Quick picks",
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("  {ctx}"), Style::default().fg(theme.fg_dim)),
-    ]);
-    frame.render_widget(Paragraph::new(hdr), Rect::new(inner.x, y, inner.width, 1));
-    y += 1;
-    if y < inner.y + inner.height {
-        render_hairline(frame, Rect::new(inner.x, y, inner.width, 1), theme);
-        y += 1;
-    }
-
-    let remaining = (inner.y + inner.height).saturating_sub(y);
-    if remaining == 0 {
-        return;
-    }
-    // Reserve space for a "Your playlists" section when playlists exist.
-    let playlist_section_h: u16 = if !state.sidebar_playlists.is_empty() {
-        // header + hairline + up to 4 playlist rows (2 lines per row = spacious) capped by remaining
-        let rows = (state.sidebar_playlists.len().min(4) as u16).saturating_mul(2);
-        (2 + rows).min(remaining.saturating_sub(4))
-    } else {
-        0
-    };
-    let list_h = remaining.saturating_sub(playlist_section_h);
-    let list_area = Rect::new(inner.x, y, inner.width, list_h);
-
-    if !state.for_you_items.is_empty() {
-        let row_h: u16 = 2; // spacious rows
-        let visible = (list_area.height / row_h).max(1) as usize;
-        let total = state.for_you_items.len();
-        let sel_idx = state.for_you_cursor.min(total.saturating_sub(1));
-        let off = if visible == 0 {
-            0
-        } else if sel_idx >= visible {
-            sel_idx + 1 - visible
-        } else {
-            0
-        };
-        for (row_i, item_i) in (off..(off + visible).min(total)).enumerate() {
-            let item = &state.for_you_items[item_i];
-            let sel = item_i == state.for_you_cursor && !state.queue_focus;
-            let row_y = list_area.y + (row_i as u16 * row_h);
-            if row_y + row_h > list_area.y + list_area.height {
-                break;
-            }
-            let bg = if sel { theme.bg_raise } else { theme.bg_panel };
-            frame.render_widget(
-                Block::default().style(Style::default().bg(bg)),
-                Rect::new(list_area.x, row_y, list_area.width, row_h),
-            );
-            let dur = item
-                .duration_secs
-                .map(|d| format_duration(d as f64))
-                .unwrap_or_default();
-            let reason = origin_label(&item.reason);
-            let title = truncate_chars(
-                &item.title,
-                list_area
-                    .width
-                    .saturating_sub(dur.chars().count() as u16 + 12) as usize,
-            );
-            let gap = list_area
-                .width
-                .saturating_sub((title.chars().count() + dur.chars().count() + 8) as u16)
-                as usize;
-            let l1 = Line::from(vec![
-                Span::styled(
-                    if sel { "▌ " } else { "  " },
-                    Style::default().fg(theme.accent),
-                ),
-                Span::styled(
-                    format!("{:02}  ", item_i + 1),
-                    Style::default().fg(theme.fg_dim),
-                ),
-                Span::styled(
-                    title,
-                    Style::default().fg(theme.fg).add_modifier(if sel {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-                ),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(dur, Style::default().fg(theme.fg_dim)),
-            ]);
-            let sub_left = truncate_chars(
-                &item.artist,
-                list_area
-                    .width
-                    .saturating_sub(reason.chars().count() as u16 + 10) as usize,
-            );
-            let sub_gap = list_area
-                .width
-                .saturating_sub((sub_left.chars().count() + reason.chars().count() + 6) as u16)
-                as usize;
-            let l2 = Line::from(vec![
-                Span::styled("    ", Style::default().fg(theme.fg_dim)),
-                Span::styled(sub_left, Style::default().fg(theme.fg_muted)),
-                Span::raw(" ".repeat(sub_gap)),
-                Span::styled(reason, Style::default().fg(theme.fg_dim)),
-            ]);
-            frame.render_widget(
-                Paragraph::new(l1),
-                Rect::new(list_area.x, row_y, list_area.width, 1),
-            );
-            if row_y + 1 < list_area.y + list_area.height {
-                frame.render_widget(
-                    Paragraph::new(l2),
-                    Rect::new(list_area.x, row_y + 1, list_area.width, 1),
-                );
-            }
-            hits.push(
-                Rect::new(
-                    list_area.x,
-                    row_y,
-                    list_area.width,
-                    row_h.min((list_area.y + list_area.height).saturating_sub(row_y)),
-                ),
-                HitTarget::ForYouRow(item_i),
-            );
-        }
-    } else if !state.queue.is_empty() {
-        let count = state.queue.len().min((list_h as usize).max(1));
-        let items: Vec<ListItem> = state
-            .queue
-            .iter()
-            .take(count)
-            .map(|q| {
-                let is_cur = state
-                    .current
-                    .as_ref()
-                    .map(|c| c.item_id == q.item_id)
-                    .unwrap_or(false);
-                let artist = q.track.artist.as_deref().unwrap_or("");
-                let orig = origin_label(&q.origin);
-                let dur = q
-                    .track
-                    .duration_secs
-                    .map(|d| format_duration(d as f64))
-                    .unwrap_or_default();
-                let left = if artist.is_empty() {
-                    q.track.title.clone()
-                } else {
-                    format!("{}  ·  {}", q.track.title, artist)
-                };
-                let left = truncate_chars(
-                    &left,
-                    list_area
-                        .width
-                        .saturating_sub(dur.chars().count() as u16 + 10)
-                        as usize,
-                );
-                let gap = list_area.width.saturating_sub(
-                    (left.chars().count() + dur.chars().count() + orig.chars().count() + 8) as u16,
-                ) as usize;
-                let line = Line::from(vec![
-                    Span::styled(
-                        if is_cur { "▶ " } else { "  " },
-                        Style::default().fg(theme.accent),
-                    ),
-                    Span::styled(
-                        left,
-                        Style::default().fg(if is_cur { theme.accent } else { theme.fg }),
-                    ),
-                    Span::raw(" ".repeat(gap)),
-                    Span::styled(format!("{orig}  "), Style::default().fg(theme.fg_dim)),
-                    Span::styled(dur, Style::default().fg(theme.fg_dim)),
-                ]);
-                ListItem::new(line)
-            })
-            .collect();
-        frame.render_widget(List::new(items), list_area);
-        for row_i in 0..(count.min(list_area.height as usize)) {
-            hits.push(
-                Rect::new(list_area.x, list_area.y + row_i as u16, list_area.width, 1),
-                HitTarget::QueueRow(row_i),
-            );
-        }
-    } else {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::raw(""),
-                Line::from(Span::styled(
-                    "Press / to search YouTube Music or paste a Spotify playlist URL.",
-                    Style::default().fg(theme.fg_muted),
-                )),
-                Line::from(Span::styled(
-                    "Press R on Explore to generate your local For You mix.",
-                    Style::default().fg(theme.fg_dim),
-                )),
-            ]),
-            list_area,
-        );
-    }
-
-    // Section: Your playlists (when they exist)
-    if !state.sidebar_playlists.is_empty() && playlist_section_h >= 4 {
-        let mut py = list_area.y + list_area.height;
-        if py + 2 <= inner.y + inner.height {
-            let hdr = Line::from(vec![
-                Span::styled(
-                    "Your playlists",
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("  {}", state.sidebar_playlists.len()),
-                    Style::default().fg(theme.fg_dim),
-                ),
-            ]);
-            frame.render_widget(Paragraph::new(hdr), Rect::new(inner.x, py, inner.width, 1));
-            py += 1;
-            if py < inner.y + inner.height {
-                render_hairline(frame, Rect::new(inner.x, py, inner.width, 1), theme);
-                py += 1;
-            }
-            for pl in state.sidebar_playlists.iter().take(4) {
-                if py + 1 > inner.y + inner.height {
-                    break;
-                }
-                let meta = format!("{} tracks", pl.item_count);
-                let name = truncate_chars(
-                    &pl.name,
-                    inner.width.saturating_sub(meta.chars().count() as u16 + 10) as usize,
-                );
-                let gap = inner
-                    .width
-                    .saturating_sub((name.chars().count() + meta.chars().count() + 6) as u16)
-                    as usize;
-                let line = Line::from(vec![
-                    Span::styled("  ♫ ", Style::default().fg(theme.fg_dim)),
-                    Span::styled(name, Style::default().fg(theme.fg)),
-                    Span::raw(" ".repeat(gap)),
-                    Span::styled(meta, Style::default().fg(theme.fg_dim)),
-                ]);
-                let row = Rect::new(inner.x, py, inner.width, 1);
-                frame.render_widget(Paragraph::new(line), row);
-                hits.push(row, HitTarget::Playlist(pl.id));
-                py += 1;
-            }
-        }
-    }
-}
-
-fn render_art_placeholder(frame: &mut Frame, art: Rect, state: &UiState, theme: &Theme) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(theme.bg_raise)),
-        art,
-    );
-    let cy = art.y + art.height / 2;
-    let glyph = if state.current.is_some() { "♪" } else { "·" };
-    let gx = art.x + art.width / 2;
-    if gx < art.x + art.width && cy < art.y + art.height {
-        frame.render_widget(
-            Paragraph::new(Span::styled(glyph, Style::default().fg(theme.fg_dim))),
-            Rect::new(gx, cy, 1, 1),
-        );
     }
 }
 
@@ -1371,7 +1012,7 @@ fn render_for_you(
     if inner.height < 4 {
         return;
     }
-    render_mood_chips(
+    home::render_mood_chips(
         frame,
         Rect::new(inner.x, inner.y, inner.width, 1),
         state,
@@ -1507,7 +1148,7 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         area.width.saturating_sub(pad * 2),
         area.height.saturating_sub(1),
     );
-    if inner.height < 3 {
+    if inner.height < 4 {
         return;
     }
     let hdr = Line::from(vec![
@@ -1524,16 +1165,45 @@ fn render_browse(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme, 
         Paragraph::new(hdr),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
+    // Search filter chips: All | Songs | Playlists | Albums | Videos | Podcasts
+    let mut chip_spans = Vec::new();
+    let mut cx = inner.x;
+    for chip in SearchFilterChip::ALL {
+        let active = chip == state.search_filter;
+        let lbl = format!(" {} ", chip.label());
+        let cw = lbl.chars().count() as u16;
+        if cx + cw <= inner.x + inner.width {
+            hits.push(
+                Rect::new(cx, inner.y + 1, cw, 1),
+                HitTarget::SearchFilter(chip.index()),
+            );
+        }
+        cx = cx.saturating_add(cw + 1);
+        let style = if active {
+            Style::default()
+                .bg(theme.bg_raise)
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(theme.bg_panel).fg(theme.fg_muted)
+        };
+        chip_spans.push(Span::styled(lbl, style));
+        chip_spans.push(Span::raw(" "));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(chip_spans)),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
     render_hairline(
         frame,
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+        Rect::new(inner.x, inner.y + 2, inner.width, 1),
         theme,
     );
     let list_area = Rect::new(
         inner.x,
-        inner.y + 2,
+        inner.y + 3,
         inner.width,
-        inner.height.saturating_sub(2),
+        inner.height.saturating_sub(3),
     );
     if state.browse_results.is_empty() {
         frame.render_widget(
@@ -1747,179 +1417,6 @@ fn render_activity(frame: &mut Frame, area: Rect, state: &UiState, theme: &Theme
         })
         .collect();
     frame.render_widget(List::new(items), list_area);
-}
-
-fn render_player_deck(
-    frame: &mut Frame,
-    area: Rect,
-    state: &UiState,
-    theme: &Theme,
-    hits: &mut HitMap,
-) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(theme.bg_base).fg(theme.fg)),
-        area,
-    );
-    if area.height == 0 {
-        return;
-    }
-
-    // Row 0: full-width timeline scrubber (`1:05 ━━━━────── 3:14`)
-    let dur = state.duration_secs.unwrap_or(0.0);
-    let ratio = if dur > 0.0 {
-        (state.position_secs / dur).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let elapsed = format!(" {:>4} ", format_duration(state.position_secs));
-    let total = if dur > 0.0 {
-        format!(" {:>4} ", format_duration(dur))
-    } else {
-        " --:--".to_string()
-    };
-    let bar_w = area.width.saturating_sub(14);
-    frame.render_widget(
-        Paragraph::new(Span::styled(elapsed, Style::default().fg(theme.fg_dim))),
-        Rect::new(area.x, area.y, 7.min(area.width), 1),
-    );
-    if bar_w >= 4 {
-        let gauge_rect = Rect::new(area.x + 7, area.y, bar_w, 1);
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(theme.accent).bg(theme.bg_raise))
-            .ratio(ratio)
-            .label("");
-        frame.render_widget(gauge, gauge_rect);
-        hits.push(gauge_rect, HitTarget::SeekBar);
-    }
-    if area.width >= 14 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(total, Style::default().fg(theme.fg_dim))),
-            Rect::new(area.x + area.width - 7, area.y, 7, 1),
-        );
-    }
-
-    // Row 1: transport controls + song/artist/album + right action controls
-    if area.height >= 2 {
-        let play_glyph = match state.state {
-            PlayState::Playing => "❚❚",
-            _ => "▶",
-        };
-        let (title, sub) = match &state.current {
-            Some(c) => {
-                let a = c.track.artist.as_deref().unwrap_or("");
-                let al = c.track.album.as_deref().unwrap_or("");
-                let s = if al.is_empty() {
-                    a.to_string()
-                } else {
-                    format!("{a} · {al}")
-                };
-                (c.track.title.clone(), s)
-            }
-            None => ("Nothing playing".to_string(), "".to_string()),
-        };
-        let repeat_glyph = match state.repeat {
-            crate::types::RepeatMode::Off => "·",
-            crate::types::RepeatMode::All => "↻",
-            crate::types::RepeatMode::One => "①",
-        };
-        let rw: u16 = 27; // "♥  ✕  ⇆  ↻  100% " max
-        let max_left = area.width.saturating_sub(rw + 1);
-        let left_line = Line::from(vec![
-            Span::raw("  "),
-            Span::styled("⏮  ", Style::default().fg(theme.fg_muted)),
-            Span::styled(
-                format!("{play_glyph}  "),
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("⏭   ", Style::default().fg(theme.fg_muted)),
-            Span::styled(
-                truncate_chars(&title, max_left.saturating_sub(14).min(36) as usize),
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                if sub.is_empty() {
-                    String::new()
-                } else {
-                    format!("  ·  {}", truncate_chars(&sub, 28))
-                },
-                Style::default().fg(theme.fg_muted),
-            ),
-        ]);
-        frame.render_widget(
-            Paragraph::new(left_line),
-            Rect::new(area.x, area.y + 1, max_left, 1),
-        );
-        // Transport buttons on row 1: "  ⏮  ▶  ⏭"
-        let ty = area.y + 1;
-        hits.push(Rect::new(area.x + 1, ty, 4, 1), HitTarget::Prev);
-        hits.push(Rect::new(area.x + 5, ty, 4, 1), HitTarget::Toggle);
-        hits.push(Rect::new(area.x + 9, ty, 4, 1), HitTarget::Next);
-        if area.width > rw {
-            let rx = area.x + area.width - rw;
-            let vol = format!("{:>3}% ", state.volume);
-            let like_style = if state.liked_current {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.fg_muted)
-            };
-            let controls = Line::from(vec![
-                Span::styled("♥  ", like_style),
-                Span::styled("✕  ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    "⇆  ",
-                    Style::default().fg(if state.shuffle {
-                        theme.accent
-                    } else {
-                        theme.fg_muted
-                    }),
-                ),
-                Span::styled(
-                    format!("{repeat_glyph}  "),
-                    Style::default().fg(if state.repeat == crate::types::RepeatMode::Off {
-                        theme.fg_muted
-                    } else {
-                        theme.accent
-                    }),
-                ),
-                Span::styled(vol, Style::default().fg(theme.fg_muted)),
-            ]);
-            frame.render_widget(Paragraph::new(controls), Rect::new(rx, ty, rw, 1));
-            // Right action controls: "♥  ✕  ⇆  ↻  80% "
-            hits.push(Rect::new(rx, ty, 3, 1), HitTarget::Like);
-            hits.push(Rect::new(rx + 3, ty, 3, 1), HitTarget::Dislike);
-            hits.push(Rect::new(rx + 6, ty, 3, 1), HitTarget::Shuffle);
-            hits.push(Rect::new(rx + 9, ty, 3, 1), HitTarget::Repeat);
-            if rw > 12 {
-                hits.push(Rect::new(rx + 12, ty, rw - 12, 1), HitTarget::Volume);
-            }
-        }
-    }
-
-    // Row 2: quiet status / key hints
-    if area.height >= 3 {
-        let (msg, color) = if let Some(m) = &state.status_message {
-            let c = if m.starts_with("ERR") || m.starts_with("Disconnected") {
-                theme.danger
-            } else {
-                theme.ok
-            };
-            (format!(" {m}"), c)
-        } else {
-            (
-                " b sidebar  / search  Space play/pause  l like  x skip  L lyrics  q queue  : cmd  ? help"
-                    .to_string(),
-                theme.fg_dim,
-            )
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(msg, Style::default().fg(color))),
-            Rect::new(area.x, area.y + 2, area.width, 1),
-        );
-    }
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -2276,7 +1773,7 @@ Q / Ctrl+C  Detach UI (audio keeps playing)";
     frame.render_widget(Paragraph::new(help).block(block), rect);
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

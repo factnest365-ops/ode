@@ -7,6 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod distill;
+
 pub const MAX_TASTE_EVENTS: i64 = 20_000;
 const HALF_LIFE_SECS: f64 = 30.0 * 86_400.0;
 const EWMA_LR: f64 = 0.35;
@@ -334,7 +336,7 @@ fn ewma_update(old_score: f64, old_ts: i64, weight: f64, now_ts: i64) -> f64 {
     (old_score * decay + EWMA_LR * weight).clamp(SCORE_MIN, SCORE_MAX)
 }
 
-fn upsert_affinity(
+pub(crate) fn upsert_affinity(
     conn: &Connection,
     kind: &str,
     key: &str,

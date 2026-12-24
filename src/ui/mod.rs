@@ -3,7 +3,9 @@
 //! Connects purely over `<state>/ode.sock`. Closing the UI leaves `oded`
 //! playing uninterrupted at 0 MB UI overhead.
 
+pub mod art_grid;
 pub mod client;
+pub mod fx;
 pub mod hit;
 pub mod kitty_art;
 pub mod state;
@@ -186,6 +188,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let mut last_art_state: Option<(String, u16, u16, u16, u16)> = None;
     let mut art_visible = false;
     let mut hits = hit::HitMap::new();
+    let mut fx = fx::StudioFx::new_with_intro();
+    let mut art_pool = art_grid::ArtGridPool::new(24);
+    let mut last_tick = std::time::Instant::now();
     let mut pending_art: Option<(
         String,
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
@@ -501,20 +506,63 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 }
             }
             let theme = Theme::build(state.theme_kind, mode);
+            let now = std::time::Instant::now();
+            let elapsed = now.saturating_duration_since(last_tick);
+            last_tick = now;
             let mut drew_size = (0u16, 0u16);
             terminal
                 .draw(|f| {
                     let a = f.area();
                     drew_size = (a.width, a.height);
                     render_with_hits(f, &state, &theme, &mut hits);
+                    fx.process(elapsed, f.buffer_mut(), a);
                 })
                 .map_err(|e| format!("draw error: {e}"))?;
 
             if use_kitty_art {
-                let art_slot = artwork_layout(
-                    ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1),
-                    &state,
-                );
+                let full_area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
+                // Virtualized inline card art pool (Home Bento shelves only; cleared when leaving Home).
+                let grid_slots = if state.tab == ActiveTab::NowPlaying
+                    && !state.session_queue_active
+                    && !fx.intro_active()
+                {
+                    let center = views::center_stage_rect(full_area, &state);
+                    views::home::collect_art_slots(center, &state)
+                } else {
+                    Vec::new()
+                };
+                let (to_draw, to_evict) = art_pool.sync_visible(&grid_slots);
+                if !to_evict.is_empty() {
+                    art_grid::emit_slot_clear_commands(terminal.backend_mut(), &to_evict);
+                }
+                for (id, slot) in to_draw {
+                    if let Some(path) =
+                        kitty_art::cached_art_png_sized(&cache_dir, &slot.url, slot.size_px)
+                    {
+                        kitty_art::emit_kitty_art(
+                            terminal.backend_mut(),
+                            &path,
+                            slot.rect.x + 1,
+                            slot.rect.y + 1,
+                            slot.rect.width,
+                            slot.rect.height,
+                            id,
+                        );
+                    } else {
+                        let cd = cache_dir.clone();
+                        let u_bg = slot.url.clone();
+                        let sz = slot.size_px;
+                        std::thread::spawn(move || {
+                            let _ = kitty_art::ensure_art_png_sized(&cd, &u_bg, sz);
+                        });
+                    }
+                }
+
+                let art_slot = if fx.intro_active() {
+                    None
+                } else {
+                    artwork_layout(full_area, &state)
+                };
                 let cur_url = state.active_artwork_url();
                 let art_px = kitty_art::preferred_art_size_px();
                 if cur_url != last_art_url {
@@ -577,26 +625,36 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 }
             }
 
-            let poll_ms = if pending_art.is_some() {
+            let poll_ms = if fx.intro_active() || state.state == crate::types::PlayState::Playing {
+                33
+            } else if pending_art.is_some() {
                 40
-            } else if state.state == crate::types::PlayState::Playing {
-                250
             } else {
                 500
             };
             if event::poll(Duration::from_millis(poll_ms)).map_err(|e| e.to_string())? {
                 let area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
                 let wide = views::is_wide_layout(area);
+                let prev_tab = state.tab;
                 match event::read().map_err(|e| e.to_string())? {
                     CEvent::Key(key) => {
+                        fx.skip_intro();
                         if handle_key(&mut state, paths, &action_tx, key, wide) {
                             break;
                         }
                     }
                     CEvent::Mouse(mouse) => {
-                        handle_mouse(&mut state, paths, &action_tx, mouse, area, wide, &hits);
+                        if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                            fx.skip_intro();
+                        }
+                        handle_mouse(
+                            &mut state, paths, &action_tx, mouse, area, wide, &hits, &mut fx,
+                        );
                     }
                     _ => {}
+                }
+                if state.tab != prev_tab {
+                    fx.trigger_tab_transition();
                 }
             }
         }
@@ -604,6 +662,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     })();
 
     if use_kitty_art {
+        let cleared = art_pool.clear_all();
+        art_grid::emit_slot_clear_commands(terminal.backend_mut(), &cleared);
         kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
     }
     let _ = disable_raw_mode();
@@ -616,6 +676,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_mouse(
     state: &mut UiState,
     paths: &Paths,
@@ -624,6 +685,7 @@ fn handle_mouse(
     area: ratatui::layout::Rect,
     wide: bool,
     hits: &hit::HitMap,
+    fx: &mut fx::StudioFx,
 ) {
     use hit::HitTarget;
     match mouse.kind {
@@ -687,6 +749,7 @@ fn handle_mouse(
                 HitTarget::PlaylistPlayAll => {
                     if let Some(pl) = &state.active_playlist {
                         if let Some(first) = pl.tracks.first() {
+                            state.session_queue_active = true;
                             spawn_human_action(
                                 paths,
                                 action_tx,
@@ -708,6 +771,8 @@ fn handle_mouse(
                 HitTarget::PlaylistTrackRow(idx) => {
                     if let Some(pl) = &state.active_playlist {
                         if let Some(t) = pl.tracks.get(idx) {
+                            state.session_queue_active = true;
+                            fx.trigger_pulse(rect);
                             spawn_human_action(
                                 paths,
                                 action_tx,
@@ -723,6 +788,52 @@ fn handle_mouse(
                     state.right_tab = rt;
                     if rt == state::RightTab::Lyrics {
                         spawn_lyrics_refresh(state, paths, action_tx);
+                    }
+                }
+                HitTarget::ShelfCard { shelf, item } => {
+                    fx.trigger_pulse(rect);
+                    if let Some(card) = state
+                        .home_shelves
+                        .get(shelf)
+                        .and_then(|s| s.items.get(item))
+                        .cloned()
+                    {
+                        if let Some(vid) = card.video_id {
+                            state.session_queue_active = true;
+                            state.tab = ActiveTab::NowPlaying;
+                            state.queue_focus = false;
+                            spawn_human_action(paths, action_tx, "play", json!({ "input": vid }));
+                            state.status_message = Some(format!("Loading: {}", card.title));
+                        } else if let Some(bid) = card.browse_id {
+                            state.status_message = Some(format!("Loading: {}", card.title));
+                            spawn_human_action(
+                                paths,
+                                action_tx,
+                                "search",
+                                json!({ "query": card.title, "limit": 20, "browse_id": bid }),
+                            );
+                        }
+                    }
+                }
+                HitTarget::SearchFilter(idx) => {
+                    let chip = state::SearchFilterChip::from_index(idx);
+                    state.search_filter = chip;
+                    fx.trigger_pulse(rect);
+                    let q = state.browse_query.trim().to_string();
+                    if !q.is_empty() {
+                        let limit = if chip == state::SearchFilterChip::Playlists {
+                            25
+                        } else {
+                            20
+                        };
+                        let mut params = json!({ "query": q, "limit": limit });
+                        if let Some(f) = chip.filter_param() {
+                            if let Some(obj) = params.as_object_mut() {
+                                obj.insert("filter".to_string(), Value::String(f.to_string()));
+                            }
+                        }
+                        spawn_human_action(paths, action_tx, "search", params);
+                        state.status_message = Some(format!("Searching {} ({q})...", chip.label()));
                     }
                 }
                 HitTarget::MoodChip(idx) => {
@@ -808,8 +919,10 @@ fn handle_mouse(
                 }
                 HitTarget::ForYouRow(idx) => {
                     state.queue_focus = false;
+                    fx.trigger_pulse(rect);
                     if state.for_you_cursor == idx {
                         if let Some(item) = state.for_you_items.get(idx).cloned() {
+                            state.session_queue_active = true;
                             spawn_human_action(
                                 paths,
                                 action_tx,
@@ -824,9 +937,11 @@ fn handle_mouse(
                 }
                 HitTarget::BrowseRow(idx) => {
                     state.queue_focus = false;
+                    fx.trigger_pulse(rect);
                     if state.browse_cursor == idx {
                         if let Some(res) = state.browse_results.get(idx).cloned() {
                             if res.kind == "track" || res.kind == "song" {
+                                state.session_queue_active = true;
                                 spawn_human_action(
                                     paths,
                                     action_tx,
@@ -842,9 +957,11 @@ fn handle_mouse(
                 }
                 HitTarget::LibraryRow(idx) => {
                     state.queue_focus = false;
+                    fx.trigger_pulse(rect);
                     if state.library_cursor == idx {
                         if let Some(item) = state.library_items.get(idx).cloned() {
                             if item.section == "like" || item.section == "history" {
+                                state.session_queue_active = true;
                                 spawn_human_action(
                                     paths,
                                     action_tx,
@@ -871,6 +988,13 @@ fn handle_mouse(
             } else if over_right || state.queue_focus || state.tab == ActiveTab::Queue {
                 if state.queue_cursor + 1 < state.queue.len() {
                     state.queue_cursor += 1;
+                }
+            } else if state.tab == ActiveTab::NowPlaying
+                && !state.session_queue_active
+                && !state.home_shelves.is_empty()
+            {
+                if state.home_scroll + 1 < state.home_shelves.len() {
+                    state.home_scroll += 1;
                 }
             } else if (state.tab == ActiveTab::ForYou || state.tab == ActiveTab::NowPlaying)
                 && state.for_you_cursor + 1 < state.for_you_items.len()
@@ -902,6 +1026,11 @@ fn handle_mouse(
                 }
             } else if over_right || state.queue_focus || state.tab == ActiveTab::Queue {
                 state.queue_cursor = state.queue_cursor.saturating_sub(1);
+            } else if state.tab == ActiveTab::NowPlaying
+                && !state.session_queue_active
+                && !state.home_shelves.is_empty()
+            {
+                state.home_scroll = state.home_scroll.saturating_sub(1);
             } else if state.tab == ActiveTab::ForYou || state.tab == ActiveTab::NowPlaying {
                 state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Playlist {
@@ -1008,12 +1137,18 @@ fn handle_key(
                         spawn_human_action(paths, action_tx, "import_spotify", json!({ "url": q }));
                         state.status_message = Some("Importing Spotify playlist...".to_string());
                     } else {
-                        spawn_human_action(
-                            paths,
-                            action_tx,
-                            "search",
-                            json!({ "query": q, "limit": 20 }),
-                        );
+                        let limit = if state.search_filter == state::SearchFilterChip::Playlists {
+                            25
+                        } else {
+                            20
+                        };
+                        let mut params = json!({ "query": q, "limit": limit });
+                        if let Some(f) = state.search_filter.filter_param() {
+                            if let Some(obj) = params.as_object_mut() {
+                                obj.insert("filter".to_string(), Value::String(f.to_string()));
+                            }
+                        }
+                        spawn_human_action(paths, action_tx, "search", params);
                         state.status_message = Some(format!("Searching: {q}..."));
                     }
                 }

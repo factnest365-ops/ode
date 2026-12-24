@@ -205,33 +205,42 @@ fn studio_queue_rail_toggle_and_artwork_layout() {
     let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
     let mut s = sample_state();
     s.tab = ActiveTab::NowPlaying;
+    s.session_queue_active = true;
     s.queue_rail_open = true;
 
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let open_text = buffer_text(&term);
     assert!(open_text.contains("q hide"), "expected open queue rail");
-    let art_open = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("sidebar art slot");
-    assert!(art_open.width >= 16 && art_open.height >= 7);
+    let art_open = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("hero art slot");
+    assert!(art_open.width >= 30 && art_open.height >= 15);
+    assert!(
+        art_open.x >= 22,
+        "hero artwork must live in center stage, not sidebar (x={})",
+        art_open.x
+    );
 
-    // Collapsing the right panel hides `q hide`; toggling sidebar shifts artwork layout.
+    // Collapsing the right panel hides `q hide` and widens the hero artwork.
     s.queue_rail_open = false;
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let closed_text = buffer_text(&term);
     assert!(!closed_text.contains("q hide"), "expected collapsed panel");
-    let art_closed = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("sidebar art");
-    assert_eq!(art_closed.width, art_open.width);
+    let art_closed = artwork_layout(Rect::new(0, 0, 120, 40), &s).expect("hero art");
+    assert!(art_closed.width >= art_open.width);
 
-    // Collapsing the left sidebar hides the sidebar artwork slot cleanly.
+    // Collapsing the left sidebar keeps hero artwork visible (zero sidebar art).
     s.sidebar_open = false;
-    assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_none());
+    assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_some());
     s.sidebar_open = true;
 
-    // Overlays and narrow screens suppress artwork emission.
+    // Inactive session queue and overlays suppress hero artwork emission.
+    s.session_queue_active = false;
+    assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_none());
+    s.session_queue_active = true;
+
     s.palette_open = true;
     assert!(artwork_layout(Rect::new(0, 0, 120, 40), &s).is_none());
     s.palette_open = false;
-    assert!(artwork_layout(Rect::new(0, 0, 80, 24), &s).is_none());
 }
 
 #[test]
@@ -270,6 +279,7 @@ fn now_playing_removes_box_soup_and_keeps_clean_chrome() {
     let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
     let mut s = sample_state();
     s.tab = ActiveTab::NowPlaying;
+    s.session_queue_active = true;
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let txt = buffer_text(&term);
@@ -281,7 +291,7 @@ fn now_playing_removes_box_soup_and_keeps_clean_chrome() {
     assert!(txt.contains("Up Next"));
     assert!(txt.contains("Lyrics"));
     assert!(txt.contains("≡"));
-    assert!(txt.contains("Quick picks"));
+    assert!(txt.contains("Like"));
 }
 
 #[test]
@@ -348,9 +358,10 @@ fn hit_map_covers_all_controls_and_lists() {
         artwork_url: None,
     });
 
-    let mut hits = HitMap::new();
+    // Home (inactive session queue) covers sidebar, mood chips, Quick picks, and footer.
+    let mut home_hits = HitMap::new();
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    term.draw(|f| render_with_hits(f, &s, &theme, &mut hits))
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut home_hits))
         .unwrap();
 
     for expected in [
@@ -362,11 +373,8 @@ fn hit_map_covers_all_controls_and_lists() {
         HitTarget::NavTab(ActiveTab::Library),
         HitTarget::Playlist(7),
         HitTarget::NewPlaylist,
-        HitTarget::RightTab(ode::ui::state::RightTab::UpNext),
-        HitTarget::RightTab(ode::ui::state::RightTab::Lyrics),
         HitTarget::MoodChip(0),
         HitTarget::ForYouRow(0),
-        HitTarget::QueueRow(0),
         HitTarget::SeekBar,
         HitTarget::Prev,
         HitTarget::Toggle,
@@ -378,8 +386,24 @@ fn hit_map_covers_all_controls_and_lists() {
         HitTarget::Volume,
     ] {
         assert!(
-            hits.find(expected).is_some(),
-            "missing hit target: {expected:?}"
+            home_hits.find(expected).is_some(),
+            "missing home hit target: {expected:?}"
+        );
+    }
+
+    // Active session queue reveals the right rail tabs and queue rows.
+    s.session_queue_active = true;
+    let mut np_hits = HitMap::new();
+    term.draw(|f| render_with_hits(f, &s, &theme, &mut np_hits))
+        .unwrap();
+    for expected in [
+        HitTarget::RightTab(ode::ui::state::RightTab::UpNext),
+        HitTarget::RightTab(ode::ui::state::RightTab::Lyrics),
+        HitTarget::QueueRow(0),
+    ] {
+        assert!(
+            np_hits.find(expected).is_some(),
+            "missing now-playing hit target: {expected:?}"
         );
     }
 }

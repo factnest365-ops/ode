@@ -18,6 +18,8 @@ pub enum HitTarget {
     PlaylistTrackRow(usize),
     RightTab(RightTab),
     MoodChip(usize),
+    ShelfCard { shelf: usize, item: usize },
+    SearchFilter(usize),
     QueueRow(usize),
     ForYouRow(usize),
     BrowseRow(usize),

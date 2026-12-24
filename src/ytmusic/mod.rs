@@ -6,6 +6,8 @@
 //! TTL cache, and strict secret redaction.
 
 pub mod auth;
+pub mod explore;
+pub mod home;
 pub mod mutate;
 pub mod parse;
 pub mod sync;
@@ -522,6 +524,16 @@ impl InnerTubeClient {
         let mut tracks = Vec::new();
         collect_responsive_tracks(&val, &mut tracks, 100);
         Ok(tracks)
+    }
+
+    pub fn browse_home(&self) -> Result<Vec<home::HomeShelf>, YtError> {
+        let val = self.post_json("browse", json!({ "browseId": "FEmusic_home" }), true)?;
+        Ok(home::parse_home_shelves(&val))
+    }
+
+    pub fn browse_explore(&self) -> Result<Vec<home::HomeShelf>, YtError> {
+        let val = self.post_json("browse", json!({ "browseId": "FEmusic_explore" }), true)?;
+        Ok(explore::parse_explore_shelves(&val))
     }
 
     pub fn browse_library_playlists(&self) -> Result<Vec<SearchItem>, YtError> {

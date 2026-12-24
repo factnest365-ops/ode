@@ -2,6 +2,7 @@
 
 use crate::player::backend::{AudioBackend, AudioSettings};
 use crate::player::decoder::{spawn_decoder, Shared, CHANNELS};
+use crate::player::envelope::{AudioEnvelope, EnvelopeMeter};
 use crate::types::EqPreset;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex};
 pub struct EngineCore {
     pub settings: AudioSettings,
     pub shared: Arc<Mutex<Shared>>,
+    pub envelope: EnvelopeMeter,
     pub playing: bool,
     pub saved_position: f64,
     pub current_source: Option<String>,
@@ -31,6 +33,7 @@ impl EngineCore {
         EngineCore {
             settings,
             shared,
+            envelope: EnvelopeMeter::default(),
             playing: false,
             saved_position: 0.0,
             current_source: None,
@@ -115,6 +118,7 @@ impl EngineCore {
     pub fn core_pause(&mut self) {
         self.saved_position = self.core_position();
         self.playing = false;
+        self.envelope.clear();
         let mut s = self.shared.lock().unwrap();
         s.primary = None;
         s.next = None;
@@ -128,6 +132,7 @@ impl EngineCore {
         self.current_duration = None;
         self.next_source = None;
         self.next_duration = None;
+        self.envelope.clear();
         let mut s = self.shared.lock().unwrap();
         s.primary = None;
         s.next = None;
@@ -204,7 +209,7 @@ struct StreamOwner {
 }
 
 impl StreamOwner {
-    fn new(shared: Arc<Mutex<Shared>>) -> Self {
+    fn new(shared: Arc<Mutex<Shared>>, envelope: EnvelopeMeter) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<StreamCmd>();
         std::thread::Builder::new()
             .name("ode-audio-out".to_string())
@@ -244,6 +249,7 @@ impl StreamOwner {
                                         .config(),
                                 };
                                 let s_arc = shared.clone();
+                                let env = envelope.clone();
                                 let st = device
                                     .build_output_stream(
                                         &config,
@@ -254,9 +260,24 @@ impl StreamOwner {
                                             let mut s = s_arc.lock().unwrap();
                                             let vol = s.volume_percent.load(Ordering::Relaxed) as f32 / 100.0;
                                             let n = s.pull(data);
+                                            let total = n * CHANNELS;
                                             // Volume applied per-sample in the callback: 0 ms latency.
-                                            for sample in data[..n * CHANNELS].iter_mut() {
+                                            for sample in data[..total].iter_mut() {
                                                 *sample *= vol;
+                                            }
+                                            if total == 0 {
+                                                env.clear();
+                                            } else {
+                                                let mut pcm = [0_i16; 1024];
+                                                let chunk_len = total.min(pcm.len()) / CHANNELS * CHANNELS;
+                                                if chunk_len > 0 {
+                                                    for (dst, &src) in
+                                                        pcm[..chunk_len].iter_mut().zip(&data[..chunk_len])
+                                                    {
+                                                        *dst = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                                                    }
+                                                    env.push_pcm_i16(&pcm[..chunk_len], CHANNELS);
+                                                }
                                             }
                                         },
                                         |_err| {},
@@ -330,7 +351,7 @@ pub struct FfmpegCpalBackend {
 impl FfmpegCpalBackend {
     pub fn new(settings: AudioSettings) -> Self {
         let core = EngineCore::new(settings);
-        let stream = StreamOwner::new(core.shared.clone());
+        let stream = StreamOwner::new(core.shared.clone(), core.envelope.clone());
         FfmpegCpalBackend { core, stream }
     }
 
@@ -467,5 +488,8 @@ impl AudioBackend for FfmpegCpalBackend {
     }
     fn child_pids(&self) -> Vec<i32> {
         self.core.child_pids()
+    }
+    fn envelope(&self) -> AudioEnvelope {
+        self.core.envelope.snapshot()
     }
 }

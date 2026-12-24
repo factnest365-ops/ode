@@ -3,6 +3,12 @@
 Local-only, macOS-first, **agent-first music client** written in Rust.
 Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-plan.md`.)
 
+## Product Philosophy (4 Pillars)
+1. **Beauty / Design:** Studio Bento layout, zero sidebar clutter, hero cover art, restrained motion, crisp typography.
+2. **Fun:** Joyful music discovery, live music-reactive waveform, smooth transitions, zero friction from launch to listening.
+3. **Max Memory Efficiency:** Single tiny native Rust binary, strict RSS ceiling (`<= 68 MB` playing + UI open), zero sidecars, zero leaks.
+4. **Max Productivity:** Keyboard-first and mouse-complete, fast CLI JSON envelope for agents, wake-on-demand daemon, instant cold start.
+
 ## Hard Product & Technical Invariants
 1. **One tiny native Rust binary** (`ode`):
    - `oded` wake-on-demand daemon (auto-starts on first CLI/API/UI call, idle auto-exit).
@@ -20,7 +26,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
    - `yt-dlp` idle = **0 MB** (reaped immediately)
    - `ode ui` open = +3-6 MB (0 MB detached)
    - Combined playing headless <= **60 MB**; UI open <= **68 MB**
-9. **Audio engine (Phase 0 amendment, see `docs/phase0/summary.md`):** On macOS 27.2.1, Homebrew `mpv 0.41.0_9` and `0.42.0_1` both fail the RSS gate (113 MB idle, +15 MB/s unbounded `Malloc Large`). v1 uses `ffmpeg` on-demand decode (48 kHz stereo PCM stdout pipe, **20.1 MB RSS / 5.5 MB dirty flat**, **0 MB idle**) into native Rust `cpal` CoreAudio behind an `AudioBackend` trait (with `--ao=null`/silent test sink support). Keep `mpv` out until upstream fixes the leak; never add an FFT/visualizer sidecar.
+9. **Audio engine (`opus_native` primary + `ffmpeg` fallback, see `docs/phase0/summary.md`):** On macOS 27.2.1, Homebrew `mpv 0.41.0_9` and `0.42.0_1` both fail the RSS gate (113 MB idle, +15 MB/s unbounded `Malloc Large`). Ode uses `opus_native` (`src/player/opus_native.rs`) as the primary decode path with `ffmpeg` (`src/player/ffmpeg_audio.rs`, 48 kHz stereo PCM stdout pipe, **20.1 MB RSS / 5.5 MB dirty flat**, **0 MB idle**) as fallback into native Rust `cpal` CoreAudio behind an `AudioBackend` trait (with `--ao=null`/silent test sink support). Keep `mpv` out until upstream fixes the leak; never add an FFT/visualizer sidecar.
 10. **Never persist expiring stream URLs.** Store canonical `source_url` / `video_id`; resolve at play time + prefetch at most 1 track ahead; retry once on 403/playback error.
 11. **Release profile:** `opt-level = "s"`, `lto = true`, `strip = true` (single binary).
 

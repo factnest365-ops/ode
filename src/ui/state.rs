@@ -2,8 +2,11 @@
 //!
 //! Zero direct DB, mpv, or ffmpeg ownership — mirrors daemon JSON events only.
 
+use crate::player::envelope::ENVELOPE_BANDS;
 use crate::types::{EqPreset, PlayState, QueueItem, RepeatMode, Track};
+use crate::ui::fx::DEFAULT_ACCENT_RGB;
 use crate::ui::theme::ThemeKind;
+use crate::ytmusic::home::HomeShelf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -143,6 +146,65 @@ pub const MOOD_CHIPS: [&str; 6] = [
     "Workout",
     "Late Night",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchFilterChip {
+    #[default]
+    All,
+    Songs,
+    Playlists,
+    Albums,
+    Videos,
+    Podcasts,
+}
+
+impl SearchFilterChip {
+    pub const ALL: [SearchFilterChip; 6] = [
+        SearchFilterChip::All,
+        SearchFilterChip::Songs,
+        SearchFilterChip::Playlists,
+        SearchFilterChip::Albums,
+        SearchFilterChip::Videos,
+        SearchFilterChip::Podcasts,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            SearchFilterChip::All => 0,
+            SearchFilterChip::Songs => 1,
+            SearchFilterChip::Playlists => 2,
+            SearchFilterChip::Albums => 3,
+            SearchFilterChip::Videos => 4,
+            SearchFilterChip::Podcasts => 5,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(SearchFilterChip::All)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchFilterChip::All => "All",
+            SearchFilterChip::Songs => "Songs",
+            SearchFilterChip::Playlists => "Playlists",
+            SearchFilterChip::Albums => "Albums",
+            SearchFilterChip::Videos => "Videos",
+            SearchFilterChip::Podcasts => "Podcasts",
+        }
+    }
+
+    pub fn filter_param(self) -> Option<&'static str> {
+        match self {
+            SearchFilterChip::All => None,
+            SearchFilterChip::Songs => Some("songs"),
+            SearchFilterChip::Playlists => Some("playlists"),
+            SearchFilterChip::Albums => Some("albums"),
+            SearchFilterChip::Videos => Some("videos"),
+            SearchFilterChip::Podcasts => Some("podcasts"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForYouItem {
@@ -350,6 +412,13 @@ pub struct UiState {
     pub browse_editing: bool,
     pub browse_results: Vec<BrowseResult>,
     pub browse_cursor: usize,
+    pub search_filter: SearchFilterChip,
+    pub home_shelves: Vec<HomeShelf>,
+    pub home_scroll: usize,
+    pub session_queue_active: bool,
+    pub audio_bands: [f32; ENVELOPE_BANDS],
+    pub audio_active: bool,
+    pub accent_rgb: (u8, u8, u8),
     pub library_items: Vec<LibraryEntry>,
     pub library_cursor: usize,
     pub for_you_items: Vec<ForYouItem>,
@@ -406,6 +475,13 @@ impl Default for UiState {
             browse_editing: false,
             browse_results: Vec::new(),
             browse_cursor: 0,
+            search_filter: SearchFilterChip::All,
+            home_shelves: Vec::new(),
+            home_scroll: 0,
+            session_queue_active: false,
+            audio_bands: [0.0; ENVELOPE_BANDS],
+            audio_active: false,
+            accent_rgb: DEFAULT_ACCENT_RGB,
             library_items: Vec::new(),
             library_cursor: 0,
             for_you_items: Vec::new(),
@@ -482,6 +558,16 @@ impl UiState {
         if let Some(seed) = data.get("active_radio_seed") {
             self.active_radio_seed = seed.as_str().map(|s| s.to_string());
         }
+        if let Some(arr) = data.get("audio_bands").and_then(Value::as_array) {
+            for (i, v) in arr.iter().take(ENVELOPE_BANDS).enumerate() {
+                if let Some(f) = v.as_f64() {
+                    self.audio_bands[i] = (f as f32).clamp(0.0, 1.0);
+                }
+            }
+        }
+        if let Some(act) = data.get("audio_active").and_then(Value::as_bool) {
+            self.audio_active = act;
+        }
         if let Some(cur) = data.get("current") {
             if cur.is_null() {
                 self.current = None;
@@ -506,6 +592,16 @@ impl UiState {
                 }
                 if let Some(dur) = data.get("duration_secs").and_then(Value::as_f64) {
                     self.duration_secs = Some(dur);
+                }
+                if let Some(arr) = data.get("audio_bands").and_then(Value::as_array) {
+                    for (i, v) in arr.iter().take(ENVELOPE_BANDS).enumerate() {
+                        if let Some(f) = v.as_f64() {
+                            self.audio_bands[i] = (f as f32).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                if let Some(act) = data.get("audio_active").and_then(Value::as_bool) {
+                    self.audio_active = act;
                 }
             }
             "track_changed" => {

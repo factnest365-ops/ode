@@ -2,6 +2,7 @@ pub mod audio_cache;
 pub mod backend;
 pub mod decoder;
 pub mod engine;
+pub mod envelope;
 pub mod ffmpeg_audio;
 pub mod null_sink;
 pub mod opus_native;
