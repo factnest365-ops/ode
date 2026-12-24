@@ -504,6 +504,24 @@ fn top_affinities(
     Ok(out)
 }
 
+/// Return all global artist affinity scores (including negative scores from skips/dislikes).
+pub fn all_artist_scores(conn: &Connection) -> HashMap<String, f64> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT entity_key, score FROM taste_affinities
+         WHERE entity_kind='artist' AND time_bucket='global'",
+    ) else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for row in rows.flatten() {
+        out.insert(row.0, row.1);
+    }
+    out
+}
+
 pub fn taste_status(conn: &Connection, now_ts: i64) -> rusqlite::Result<TasteStatus> {
     let events_count: i64 =
         conn.query_row("SELECT COUNT(*) FROM taste_events", [], |r| r.get(0))?;

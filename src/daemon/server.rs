@@ -38,6 +38,10 @@ enum Msg {
     },
     EnrichedTrack(Track),
     ForYouCandidates(Vec<Track>),
+    HomeResult {
+        reply: Sender<Value>,
+        result: Result<Vec<crate::ytmusic::home::HomeShelf>, crate::ytmusic::YtError>,
+    },
     #[allow(dead_code)]
     Shutdown,
 }
@@ -259,7 +263,7 @@ struct Reducer {
     autoplay_gen: Arc<AtomicU64>,
     last_progress: Instant,
     proposal_counter: u64,
-    yt: crate::ytmusic::InnerTubeClient,
+    yt: Arc<crate::ytmusic::InnerTubeClient>,
     active_radio_seed: Option<String>,
     active_mood: Option<String>,
     taste_session_id: Option<i64>,
@@ -277,7 +281,11 @@ struct Reducer {
 
 impl Reducer {
     fn persist(&mut self) {
-        if let Err(e) = self.db.save_queue(&self.app) {
+        if let Err(e) = self.db.save_queue_with_context(
+            &self.app,
+            self.active_radio_seed.as_deref(),
+            self.active_mood.as_deref(),
+        ) {
             crate::config::append_log(&self.paths, &format!("persist failed: {e}"));
         }
     }
@@ -674,7 +682,11 @@ impl Reducer {
         );
         // Stop after 3 consecutive failures so a blocked network never burns through the whole queue.
         let cap = max_attempts.min(3);
-        if !chain_skip || f.code == "missing_binary" || attempts + 1 >= cap {
+        if !chain_skip
+            || self.app.queue.len() <= 1
+            || f.code == "missing_binary"
+            || attempts + 1 >= cap
+        {
             self.app.state = PlayState::Paused;
             self.persist();
             self.emit_state();
@@ -781,8 +793,8 @@ impl Reducer {
             }
             None => {
                 let autoplay = std::env::var("ODE_AUTOPLAY")
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(true);
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
                 if autoplay {
                     if let Some(seed_id) = last_yt_seed {
                         crate::config::append_log(
@@ -1412,9 +1424,17 @@ impl Reducer {
                     },
                     Some(inp) => match self.resolve_input_or_query(inp) {
                         Ok(track) => {
+                            let replace_queue = params
+                                .get("replace_queue")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                             let _ = self.db.upsert_track(&track);
                             self.maybe_enrich_track(&track);
                             self.finish_history(0.0, true);
+                            if replace_queue {
+                                self.app.clear(false);
+                                self.app.repeat = RepeatMode::Off;
+                            }
                             let _item = self.app.add_item(track, "agent", false);
                             self.audit("play", &format!("input={}", crate::redact::redact(inp)));
                             self.persist();
@@ -2061,7 +2081,11 @@ impl Reducer {
                 }
             }
             "search" => {
-                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let query = params
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let filter_str = params
                     .get("type")
                     .and_then(|v| v.as_str())
@@ -2069,32 +2093,87 @@ impl Reducer {
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 let filter = crate::ytmusic::SearchFilter::parse(filter_str)
                     .unwrap_or(crate::ytmusic::SearchFilter::Song);
-                match self.yt.search(query, filter, limit) {
-                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
-                    Err(e) => err(e.code(), &e.message(), e.retryable()),
-                }
+                let yt = self.yt.clone();
+                let tx = reply;
+                std::thread::Builder::new()
+                    .name("ode-search".to_string())
+                    .spawn(move || {
+                        let resp = match yt.search(&query, filter, limit) {
+                            Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                            Err(e) => err(e.code(), &e.message(), e.retryable()),
+                        };
+                        let _ = tx.send(resp);
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "browse.playlist" => {
-                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let tok = params.get("page_token").and_then(|v| v.as_str());
-                match self.yt.browse_playlist(id, tok) {
-                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
-                    Err(e) => err(e.code(), &e.message(), e.retryable()),
-                }
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let tok = params
+                    .get("page_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let yt = self.yt.clone();
+                let tx = reply;
+                std::thread::Builder::new()
+                    .name("ode-browse-playlist".to_string())
+                    .spawn(move || {
+                        let resp = match yt.browse_playlist(&id, tok.as_deref()) {
+                            Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                            Err(e) => err(e.code(), &e.message(), e.retryable()),
+                        };
+                        let _ = tx.send(resp);
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "browse.album" => {
-                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                match self.yt.browse_album(id) {
-                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
-                    Err(e) => err(e.code(), &e.message(), e.retryable()),
-                }
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let yt = self.yt.clone();
+                let tx = reply;
+                std::thread::Builder::new()
+                    .name("ode-browse-album".to_string())
+                    .spawn(move || {
+                        let resp = match yt.browse_album(&id) {
+                            Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                            Err(e) => err(e.code(), &e.message(), e.retryable()),
+                        };
+                        let _ = tx.send(resp);
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "browse.artist" => {
-                let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                match self.yt.browse_artist(id) {
-                    Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
-                    Err(e) => err(e.code(), &e.message(), e.retryable()),
-                }
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let yt = self.yt.clone();
+                let tx = reply;
+                std::thread::Builder::new()
+                    .name("ode-browse-artist".to_string())
+                    .spawn(move || {
+                        let resp = match yt.browse_artist(&id) {
+                            Ok(page) => ok(serde_json::to_value(page).unwrap_or(json!({}))),
+                            Err(e) => err(e.code(), &e.message(), e.retryable()),
+                        };
+                        let _ = tx.send(resp);
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "browse.moods" => {
                 let cat = params.get("category").and_then(|v| v.as_str());
@@ -2210,45 +2289,19 @@ impl Reducer {
                 }
             }
             "home" => {
-                let now = crate::types::now_unix();
-                let (mut shelves, online) = match self.yt.browse_home() {
-                    Ok(fetched) => {
-                        let _ = crate::taste::distill::ingest_shelf_bootstrap(
-                            self.db.conn(),
-                            &fetched,
-                            now,
-                        );
-                        (fetched, true)
-                    }
-                    Err(_) => (Vec::new(), false),
-                };
-                let (local_events, artist_scores) =
-                    match crate::taste::taste_status(self.db.conn(), now) {
-                        Ok(st) => {
-                            let scores: std::collections::HashMap<String, f64> = st
-                                .top_artists
-                                .into_iter()
-                                .map(|a| (a.entity_key, a.score))
-                                .collect();
-                            (st.events_count, scores)
-                        }
-                        Err(_) => (0, std::collections::HashMap::new()),
-                    };
-                let mode = crate::taste::distill::decide_taste_mode(local_events, online);
-                for shelf in &mut shelves {
-                    shelf.items =
-                        crate::taste::distill::rank_shelf_cards(&shelf.items, &artist_scores, mode);
-                }
-                let mode_str = match mode {
-                    crate::taste::distill::TasteMode::Cold => "cold",
-                    crate::taste::distill::TasteMode::Warm => "warm",
-                    crate::taste::distill::TasteMode::Owned => "owned",
-                };
-                ok(json!({
-                    "mode": mode_str,
-                    "offline": !online,
-                    "shelves": shelves,
-                }))
+                let yt = self.yt.clone();
+                let req_tx = self.req_tx.clone();
+                let rl = self.np_tx.rl.clone();
+                std::thread::Builder::new()
+                    .name("ode-home-fetch".to_string())
+                    .spawn(move || {
+                        let result = yt.browse_home();
+                        let _ = req_tx.send(Msg::HomeResult { reply, result });
+                        rl.stop();
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "explore" => {
                 let now = crate::types::now_unix();
@@ -2263,15 +2316,25 @@ impl Reducer {
                     .or(self.active_mood.as_deref());
                 let queries =
                     crate::ytmusic::explore::build_niche_explore_queries(&top_artists, mood);
-                let (shelves, offline) = match self.yt.browse_explore() {
-                    Ok(fetched) => (fetched, false),
-                    Err(_) => (Vec::new(), true),
-                };
-                ok(json!({
-                    "offline": offline,
-                    "queries": queries,
-                    "shelves": shelves,
-                }))
+                let yt = self.yt.clone();
+                let tx = reply;
+                std::thread::Builder::new()
+                    .name("ode-explore-fetch".to_string())
+                    .spawn(move || {
+                        let (shelves, offline, error) = match yt.browse_explore() {
+                            Ok(fetched) => (fetched, false, None),
+                            Err(e) => (Vec::new(), true, Some(e.message())),
+                        };
+                        let _ = tx.send(ok(json!({
+                            "offline": offline,
+                            "error": error,
+                            "queries": queries,
+                            "shelves": shelves,
+                        })));
+                    })
+                    .ok();
+                self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                return (None, false);
             }
             "for_you" => {
                 let count = params
@@ -3404,7 +3467,7 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             }
         })
         .and_then(|p| crate::ytmusic::auth::CookieAuth::from_file(&p));
-    let yt = crate::ytmusic::InnerTubeClient::new(cookie_auth);
+    let yt = Arc::new(crate::ytmusic::InnerTubeClient::new(cookie_auth));
     // Keep NowPlayingBridge on the main thread so macOS MPRemoteCommandCenter
     // (F8 / Play-Pause / Next / Prev / AirPods) receives CFRunLoop callbacks!
     let main_rl = RunLoopHandle::current();
@@ -3476,8 +3539,8 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             last_progress: Instant::now(),
             proposal_counter: 0,
             yt,
-            active_radio_seed: None,
-            active_mood: None,
+            active_radio_seed: row.active_radio_seed,
+            active_mood: row.active_mood,
             taste_session_id: None,
             np_tx,
             req_tx: reducer_req_tx,
@@ -3543,6 +3606,51 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     if added > 0 {
                         reducer.emit("for_you_updated", json!({ "added": added }));
                     }
+                }
+                Ok(Msg::HomeResult { reply, result }) => {
+                    let now = crate::types::now_unix();
+                    let (mut shelves, online, auth_required, error) = match result {
+                        Ok(fetched) => {
+                            let _ = crate::taste::distill::ingest_shelf_bootstrap(
+                                reducer.db.conn(),
+                                &fetched,
+                                now,
+                            );
+                            (fetched, true, false, None)
+                        }
+                        Err(e) => {
+                            let auth_req = matches!(e, crate::ytmusic::YtError::AuthRequired(_));
+                            let msg = e.message();
+                            crate::config::append_log(
+                                &reducer.paths,
+                                &format!("browse_home failed auth_required={auth_req}: {msg}"),
+                            );
+                            (Vec::new(), false, auth_req, Some(msg))
+                        }
+                    };
+                    let local_events =
+                        crate::taste::distill::real_local_event_count(reducer.db.conn());
+                    let artist_scores = crate::taste::all_artist_scores(reducer.db.conn());
+                    let mode = crate::taste::distill::decide_taste_mode(local_events, online);
+                    for shelf in &mut shelves {
+                        shelf.items = crate::taste::distill::rank_shelf_cards(
+                            &shelf.items,
+                            &artist_scores,
+                            mode,
+                        );
+                    }
+                    let mode_str = match mode {
+                        crate::taste::distill::TasteMode::Cold => "cold",
+                        crate::taste::distill::TasteMode::Warm => "warm",
+                        crate::taste::distill::TasteMode::Owned => "owned",
+                    };
+                    let _ = reply.send(ok(json!({
+                        "mode": mode_str,
+                        "offline": !online,
+                        "auth_required": auth_required,
+                        "error": error,
+                        "shelves": shelves,
+                    })));
                 }
                 Ok(Msg::EnrichedTrack(track)) => {
                     reducer.apply_enriched_track(track);

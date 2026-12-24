@@ -234,6 +234,16 @@ fn core_capabilities_have_production_callers() {
             "call taste::distill::rank_shelf_cards from src/daemon/server.rs \"home\" handler",
         ),
         (
+            "all_artist_scores",
+            &["src/taste/mod.rs"],
+            "call taste::all_artist_scores from src/daemon/server.rs \"home\" handler",
+        ),
+        (
+            "real_local_event_count",
+            &["src/taste/distill.rs"],
+            "call taste::distill::real_local_event_count from src/daemon/server.rs \"home\" handler",
+        ),
+        (
             "EnvelopeMeter",
             &["src/player/envelope.rs"],
             "wire EnvelopeMeter into src/player/engine.rs",
@@ -327,5 +337,31 @@ fn sonora_mode_targets_wired_in_ui_mod() {
             contains_ident(ui_mod, target),
             "ORPHANED HIT TARGET `{target}` missing in src/ui/mod.rs. Fix: handle HitTarget::{target} in src/ui/mod.rs"
         );
+    }
+}
+
+#[test]
+fn ui_daemon_ipc_params_match() {
+    let files = load_prod_src();
+    let ui_mod = files.get("src/ui/mod.rs").expect("missing src/ui/mod.rs");
+    assert!(
+        !ui_mod.contains("\"pos_secs\""),
+        "IPC MISMATCH: src/ui/mod.rs sends `\"pos_secs\"` instead of `\"sec\"` for SeekBar"
+    );
+    assert!(
+        !ui_mod.contains("\"enqueue\": \"end\""),
+        "IPC MISMATCH: src/ui/mod.rs sends `\"enqueue\": \"end\"` instead of `\"next\": false` for PlaylistPlayAll"
+    );
+    // Ensure no `"search"` call passes `"browse_id":` (must dispatch to browse.playlist/album/artist).
+    for (idx, _) in ui_mod.match_indices("\"search\"") {
+        let end = (idx + 240).min(ui_mod.len());
+        let window = &ui_mod[idx..end];
+        if let Some(semi) = window.find(';') {
+            let call = &window[..semi];
+            assert!(
+                !call.contains("\"browse_id\":"),
+                "IPC MISMATCH: src/ui/mod.rs passes `\"browse_id\":` inside a `\"search\"` call; use `browse.playlist`/`browse.album`/`browse.artist`"
+            );
+        }
     }
 }

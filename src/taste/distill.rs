@@ -5,7 +5,7 @@
 //! shelves. As real local events accumulate (`Warm` -> `Owned`), or whenever
 //! offline, Ode re-ranks shelves using local EWMA artist affinities.
 
-use crate::taste::{norm_key, upsert_affinity, TimeBucket, MAX_TASTE_EVENTS};
+use crate::taste::{norm_key, TimeBucket, MAX_TASTE_EVENTS};
 use crate::ytmusic::home::{HomeShelf, ShelfCard};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -58,8 +58,20 @@ fn extract_artist(subtitle: &str) -> Option<String> {
     Some(first.to_string())
 }
 
-/// Idempotently seed existing `taste_events` and `taste_affinities` tables from
-/// YT Music home shelves using a gentle positive weight.
+/// Count real user-driven events, excluding unplayed `yt_bootstrap` rows so
+/// bootstrap history never falsely trips `Warm` or `Owned` taste mode.
+pub fn real_local_event_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM taste_events WHERE source != ?1",
+        params![BOOTSTRAP_SOURCE],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Idempotently record YT Music home shelf cards into `taste_events` as
+/// `yt_bootstrap` candidate history **without** mutating `taste_affinities`,
+/// so unplayed home cards never poison top artists or skew recommendations.
 ///
 /// Returns the number of newly ingested cards. Calling this again with the
 /// same shelves inserts zero duplicate rows, and `taste_events` is pruned to
@@ -115,15 +127,6 @@ pub fn ingest_shelf_bootstrap(
                 ],
             )
             .map_err(|e| e.to_string())?;
-
-            for b in [TimeBucket::Global, bucket] {
-                upsert_affinity(conn, "track", &track_id, b, BOOTSTRAP_WEIGHT, false, ts)
-                    .map_err(|e| e.to_string())?;
-                if let Some(ref a) = artist_norm {
-                    upsert_affinity(conn, "artist", a, b, BOOTSTRAP_WEIGHT, false, ts)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
 
             ingested += 1;
         }
@@ -317,18 +320,66 @@ mod tests {
             .unwrap();
         assert_eq!(events_count, 2);
 
-        let artist_score: f64 = conn
+        let artist_aff_count: i64 = conn
             .query_row(
-                "SELECT score FROM taste_affinities
-                 WHERE entity_kind='artist' AND entity_key='artist alpha' AND time_bucket='global'",
+                "SELECT COUNT(*) FROM taste_affinities WHERE entity_kind='artist'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(artist_score > 0.0);
+        assert_eq!(
+            artist_aff_count, 0,
+            "bootstrap must not pollute artist affinities for unplayed cards"
+        );
+
+        // real_local_event_count excludes yt_bootstrap rows.
+        assert_eq!(real_local_event_count(&conn), 0);
+        conn.execute(
+            "INSERT INTO taste_events
+             (track_id, artist_norm, album_norm, source, time_bucket, weight, ts)
+             VALUES ('yt:real1', 'artist real', NULL, 'complete', 'global', 1.0, ?1)",
+            params![ts],
+        )
+        .unwrap();
+        assert_eq!(real_local_event_count(&conn), 1);
 
         // Verify empty shelf slice is a no-op.
         assert_eq!(ingest_shelf_bootstrap(&conn, &[], ts).unwrap(), 0);
+    }
+
+    #[test]
+    fn all_artist_scores_includes_negative_and_more_than_five_artists() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_taste_schema(&conn);
+        let ts = 1_700_000_000;
+
+        for i in 0..8 {
+            let score = if i < 6 {
+                1.0 + i as f64 * 0.2
+            } else {
+                -(i as f64 * 0.5)
+            };
+            conn.execute(
+                "INSERT INTO taste_affinities
+                 (entity_kind, entity_key, time_bucket, score, plays, skips, last_ts)
+                 VALUES ('artist', ?1, 'global', ?2, 1, 0, ?3)",
+                params![format!("artist_{i}"), score, ts],
+            )
+            .unwrap();
+        }
+        // Non-global bucket should not overwrite global entries.
+        conn.execute(
+            "INSERT INTO taste_affinities
+             (entity_kind, entity_key, time_bucket, score, plays, skips, last_ts)
+             VALUES ('artist', 'artist_7', 'morning', 9.9, 1, 0, ?1)",
+            params![ts],
+        )
+        .unwrap();
+
+        let scores = crate::taste::all_artist_scores(&conn);
+        assert_eq!(scores.len(), 8);
+        assert_eq!(scores.get("artist_6").copied(), Some(-3.0));
+        assert_eq!(scores.get("artist_7").copied(), Some(-3.5));
     }
 
     #[test]

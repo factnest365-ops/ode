@@ -245,6 +245,15 @@ impl Db {
     /// Replace queue_items wholesale and persist queue_state. Cheap for the
     /// bounded (hundreds of items) queues ode holds.
     pub fn save_queue(&self, state: &AppState) -> Result<()> {
+        self.save_queue_with_context(state, None, None)
+    }
+
+    pub fn save_queue_with_context(
+        &self,
+        state: &AppState,
+        active_radio_seed: Option<&str>,
+        active_mood: Option<&str>,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for item in &state.queue {
             tx.execute(
@@ -262,8 +271,8 @@ impl Db {
         }
         tx.execute(
             "INSERT INTO queue_state (id, current_item_id, position_secs, repeat_mode, shuffle, volume, speed, eq_preset, normalize, crossfade_secs, sleep_until, play_state, active_radio_seed, active_mood)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)
-             ON CONFLICT(id) DO UPDATE SET current_item_id=excluded.current_item_id, position_secs=excluded.position_secs, repeat_mode=excluded.repeat_mode, shuffle=excluded.shuffle, volume=excluded.volume, speed=excluded.speed, eq_preset=excluded.eq_preset, normalize=excluded.normalize, crossfade_secs=excluded.crossfade_secs, sleep_until=excluded.sleep_until, play_state=excluded.play_state",
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET current_item_id=excluded.current_item_id, position_secs=excluded.position_secs, repeat_mode=excluded.repeat_mode, shuffle=excluded.shuffle, volume=excluded.volume, speed=excluded.speed, eq_preset=excluded.eq_preset, normalize=excluded.normalize, crossfade_secs=excluded.crossfade_secs, sleep_until=excluded.sleep_until, play_state=excluded.play_state, active_radio_seed=excluded.active_radio_seed, active_mood=excluded.active_mood",
             params![
                 state.current_item_id,
                 state.position_secs,
@@ -276,6 +285,8 @@ impl Db {
                 state.crossfade_secs as f64,
                 state.sleep_until,
                 state.state.as_str(),
+                active_radio_seed,
+                active_mood,
             ],
         )?;
         tx.commit()?;

@@ -491,6 +491,13 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                     spawn_playlists_refresh(paths, &action_tx);
                                 }
                                 "home" | "explore" => {
+                                    if d.get("auth_required").and_then(Value::as_bool) == Some(true)
+                                    {
+                                        state.status_message = Some(
+                                            "YT Music cookies not configured — run `ode yt status`"
+                                                .to_string(),
+                                        );
+                                    }
                                     if let Some(arr) = d.get("shelves").and_then(Value::as_array) {
                                         let shelves: Vec<crate::ytmusic::home::HomeShelf> = arr
                                             .iter()
@@ -829,7 +836,12 @@ fn handle_mouse(
                 }
                 HitTarget::Playlist(pl_id) => {
                     state.status_message = Some(format!("Loading playlist #{pl_id}…"));
-                    spawn_human_action(paths, action_tx, "playlist.show", json!({ "id": pl_id }));
+                    spawn_human_action(
+                        paths,
+                        action_tx,
+                        "playlist.show",
+                        json!({ "playlist": pl_id.to_string() }),
+                    );
                 }
                 HitTarget::NewPlaylist => {
                     state.creating_playlist = true;
@@ -850,7 +862,7 @@ fn handle_mouse(
                                     paths,
                                     action_tx,
                                     "queue.add",
-                                    json!({ "input": t.input, "enqueue": "end" }),
+                                    json!({ "input": t.input, "next": false }),
                                 );
                             }
                             state.status_message = Some(format!("Playing: {}", pl.name));
@@ -891,16 +903,21 @@ fn handle_mouse(
                             state.session_queue_active = true;
                             state.tab = ActiveTab::NowPlaying;
                             state.queue_focus = false;
-                            spawn_human_action(paths, action_tx, "play", json!({ "input": vid }));
-                            state.status_message = Some(format!("Loading: {}", card.title));
-                        } else if let Some(bid) = card.browse_id {
-                            state.status_message = Some(format!("Loading: {}", card.title));
                             spawn_human_action(
                                 paths,
                                 action_tx,
-                                "search",
-                                json!({ "query": card.title, "limit": 20, "browse_id": bid }),
+                                "play",
+                                json!({ "input": vid, "replace_queue": true }),
                             );
+                            state.status_message = Some(format!("Loading: {}", card.title));
+                        } else if let Some(bid) = card.browse_id {
+                            let rpc = match card.kind {
+                                crate::ytmusic::home::CardKind::Album => "browse.album",
+                                crate::ytmusic::home::CardKind::Artist => "browse.artist",
+                                _ => "browse.playlist",
+                            };
+                            state.status_message = Some(format!("Opening: {}", card.title));
+                            spawn_human_action(paths, action_tx, rpc, json!({ "id": bid }));
                         }
                     }
                 }
@@ -918,7 +935,7 @@ fn handle_mouse(
                         let mut params = json!({ "query": q, "limit": limit });
                         if let Some(f) = chip.filter_param() {
                             if let Some(obj) = params.as_object_mut() {
-                                obj.insert("filter".to_string(), Value::String(f.to_string()));
+                                obj.insert("type".to_string(), Value::String(f.to_string()));
                             }
                         }
                         spawn_human_action(paths, action_tx, "search", params);
@@ -950,7 +967,7 @@ fn handle_mouse(
                                 paths,
                                 action_tx,
                                 "seek",
-                                json!({ "pos_secs": target_pos }),
+                                json!({ "sec": target_pos }),
                             );
                             state.position_secs = target_pos;
                         }
@@ -1016,7 +1033,7 @@ fn handle_mouse(
                                 paths,
                                 action_tx,
                                 "play",
-                                json!({ "input": item.input }),
+                                json!({ "input": item.input, "replace_queue": true }),
                             );
                             state.status_message = Some(format!("Loading: {}", item.title));
                         }
@@ -1035,26 +1052,17 @@ fn handle_mouse(
                                     paths,
                                     action_tx,
                                     "play",
-                                    json!({ "input": res.id }),
+                                    json!({ "input": res.id, "replace_queue": true }),
                                 );
                                 state.status_message = Some(format!("Loading: {}", res.title));
-                            } else if res.kind == "playlist" {
-                                state.status_message =
-                                    Some(format!("Opening playlist: {}", res.title));
-                                spawn_human_action(
-                                    paths,
-                                    action_tx,
-                                    "search",
-                                    json!({ "query": res.title, "limit": 25, "browse_id": res.id }),
-                                );
                             } else {
+                                let rpc = match res.kind.as_str() {
+                                    "album" => "browse.album",
+                                    "artist" => "browse.artist",
+                                    _ => "browse.playlist",
+                                };
                                 state.status_message = Some(format!("Opening: {}", res.title));
-                                spawn_human_action(
-                                    paths,
-                                    action_tx,
-                                    "search",
-                                    json!({ "query": res.title, "limit": 20, "browse_id": res.id }),
-                                );
+                                spawn_human_action(paths, action_tx, rpc, json!({ "id": res.id }));
                             }
                         }
                     } else {
@@ -1251,7 +1259,7 @@ fn handle_key(
                         let mut params = json!({ "query": q, "limit": limit });
                         if let Some(f) = state.search_filter.filter_param() {
                             if let Some(obj) = params.as_object_mut() {
-                                obj.insert("filter".to_string(), Value::String(f.to_string()));
+                                obj.insert("type".to_string(), Value::String(f.to_string()));
                             }
                         }
                         spawn_human_action(paths, action_tx, "search", params);
@@ -1504,23 +1512,30 @@ fn handle_key(
                                 paths,
                                 action_tx,
                                 "play",
-                                json!({ "input": item.input }),
+                                json!({ "input": item.input, "replace_queue": true }),
                             );
                             state.status_message = Some(format!("Loading: {}", item.title));
                         }
                     }
                     ActiveTab::Browse => {
                         if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
-                            if res.kind == "track" || res.kind == "song" {
+                            if res.kind == "track" || res.kind == "song" || res.kind == "video" {
+                                state.session_queue_active = true;
                                 spawn_human_action(
                                     paths,
                                     action_tx,
                                     "play",
-                                    json!({ "input": res.id }),
+                                    json!({ "input": res.id, "replace_queue": true }),
                                 );
                                 state.status_message = Some(format!("Loading: {}", res.title));
-                            } else if res.kind == "playlist" {
-                                state.status_message = Some(format!("Playlist: {}", res.title));
+                            } else {
+                                let rpc = match res.kind.as_str() {
+                                    "album" => "browse.album",
+                                    "artist" => "browse.artist",
+                                    _ => "browse.playlist",
+                                };
+                                state.status_message = Some(format!("Opening: {}", res.title));
+                                spawn_human_action(paths, action_tx, rpc, json!({ "id": res.id }));
                             }
                         }
                     }

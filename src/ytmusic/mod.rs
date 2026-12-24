@@ -59,6 +59,7 @@ impl SearchFilter {
             "album" | "albums" => Some(SearchFilter::Album),
             "artist" | "artists" => Some(SearchFilter::Artist),
             "playlist" | "playlists" => Some(SearchFilter::Playlist),
+            "podcast" | "podcasts" => Some(SearchFilter::All),
             _ => None,
         }
     }

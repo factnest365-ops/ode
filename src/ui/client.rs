@@ -28,7 +28,7 @@ impl SocketClient {
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let mut stream = crate::cli::connect_waking(&self.paths, 5_000, &[])
             .map_err(|e| format!("cannot connect to oded socket: {}", e.message))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         let req = json!({ "method": method, "params": params });
         let line = format!("{}\n", serde_json::to_string(&req).unwrap_or_default());
@@ -40,9 +40,16 @@ impl SocketClient {
             .map_err(|e| format!("socket flush failed: {e}"))?;
         let mut reader = BufReader::new(stream);
         let mut resp = String::new();
-        reader
-            .read_line(&mut resp)
-            .map_err(|e| format!("socket read failed: {e}"))?;
+        reader.read_line(&mut resp).map_err(|e| {
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                "request timed out (YT Music slow or offline — try again)".to_string()
+            } else {
+                format!("socket read failed: {e}")
+            }
+        })?;
         serde_json::from_str::<Value>(&resp).map_err(|e| format!("invalid daemon JSON: {e}"))
     }
 
