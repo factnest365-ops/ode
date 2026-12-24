@@ -204,6 +204,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 match ev {
                     UiEvent::DaemonEvent { name, data } => {
                         let is_track_change = name == "track_changed";
+                        let is_for_you_update = name == "for_you_updated";
                         state.apply_event(&name, &data);
                         if is_track_change {
                             if state
@@ -215,6 +216,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                 state.status_message = None;
                             }
                             spawn_lyrics_refresh(&state, paths, &action_tx);
+                        } else if is_for_you_update && !state.for_you_loading {
+                            state.for_you_loading = true;
+                            spawn_for_you_refresh(paths, &action_tx);
                         }
                     }
                     UiEvent::Disconnected(msg) => {

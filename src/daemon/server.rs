@@ -266,6 +266,13 @@ struct Reducer {
     np_tx: NowPlayingSender,
     req_tx: Sender<Msg>,
     enrich_in_flight: Vec<String>,
+    last_for_you_fetch_at: i64,
+    last_rpc_latency_us: u64,
+    last_load_to_play_ms: Option<u64>,
+    load_started_at: Option<Instant>,
+    prefetch_hits: u64,
+    prefetch_misses: u64,
+    audio_cache_hits: u64,
 }
 
 impl Reducer {
@@ -318,6 +325,7 @@ impl Reducer {
     fn status_data(&self) -> Value {
         let (daemon_kb, decoder_kb) = rss_for(std::process::id(), &self.backend.child_pids());
         let daemon_fp_kb = phys_footprint_kb(std::process::id());
+        let (cache_files, cache_bytes) = crate::player::audio_cache::stats(&self.paths);
         let current = self.app.current_item().map(Self::item_json);
         json!({
             "state": self.app.state.as_str(),
@@ -344,6 +352,15 @@ impl Reducer {
             "subscribers": self.hub.subscriber_count(),
             "active_radio_seed": self.active_radio_seed,
             "active_mood": self.active_mood,
+            "metrics": {
+                "last_rpc_latency_us": self.last_rpc_latency_us,
+                "last_load_to_play_ms": self.last_load_to_play_ms,
+                "prefetch_hits": self.prefetch_hits,
+                "prefetch_misses": self.prefetch_misses,
+                "audio_cache_hits": self.audio_cache_hits,
+                "audio_cache_files": cache_files,
+                "audio_cache_bytes": cache_bytes,
+            },
         })
     }
 
@@ -538,7 +555,7 @@ impl Reducer {
                 return;
             }
         };
-        // Fast path: local file or RAM-cached URL finishes synchronously (<5 ms).
+        // Fast path: local file, disk LRU audio cache, or RAM-cached URL finishes synchronously (<10 ms).
         let fast_source = if item.track.is_local() {
             let path = item.track.source_url.clone();
             if std::path::Path::new(&path).is_file() {
@@ -550,15 +567,24 @@ impl Reducer {
                     false,
                 )))
             }
+        } else if let Some(cached_path) =
+            crate::player::audio_cache::lookup(&self.paths, &item.track.source_id)
+        {
+            self.audio_cache_hits = self.audio_cache_hits.saturating_add(1);
+            Some(Ok(cached_path.to_string_lossy().to_string()))
         } else {
             self.yt
                 .resolve_stream_fast(&item.track.source_id)
                 .map(|(u, _)| Ok(u))
         };
+        self.load_started_at = Some(Instant::now());
 
         if let Some(res) = fast_source {
             match res.and_then(|src| self.finish_load_item(&item, &src, pos)) {
                 Ok(()) => {
+                    if let Some(t0) = self.load_started_at.take() {
+                        self.last_load_to_play_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
                     if is_retry {
                         self.app.current_retried = true;
                     }
@@ -768,7 +794,7 @@ impl Reducer {
                                 let (rtx, rrx) = channel();
                                 let _ = tx.send(Msg::Request {
                                     method: "radio".to_string(),
-                                    params: json!({ "seed": seed_id, "count": 12 }),
+                                    params: json!({ "id": seed_id, "count": 12 }),
                                     reply: rtx,
                                 });
                                 if let Ok(v) = rrx.recv_timeout(Duration::from_secs(20)) {
@@ -909,8 +935,13 @@ impl Reducer {
                         self.pending_next = Some(PendingNext {
                             item_id: pf.next_item_id,
                         });
+                        self.prefetch_hits = self.prefetch_hits.saturating_add(1);
+                    } else {
+                        self.prefetch_misses = self.prefetch_misses.saturating_add(1);
                     }
                 }
+            } else {
+                self.prefetch_misses = self.prefetch_misses.saturating_add(1);
             }
             return;
         }
@@ -930,22 +961,7 @@ impl Reducer {
         if !self.app.should_prefetch(pos, duration) {
             return;
         }
-        let candidate_idx = if self.app.repeat == RepeatMode::One {
-            self.app.current_index()
-        } else if self.app.shuffle {
-            // Shuffle picks randomly on EOF; never prefetch sequential `ci + 1`.
-            None
-        } else if let Some(ci) = self.app.current_index() {
-            if ci + 1 < self.app.queue.len() {
-                Some(ci + 1)
-            } else if self.app.repeat == RepeatMode::All && !self.app.queue.is_empty() {
-                Some(0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let candidate_idx = self.app.plan_next_index(now_millis() ^ 0x9e37_u64);
         let candidate_idx = match candidate_idx {
             Some(i) => i,
             None => {
@@ -957,13 +973,27 @@ impl Reducer {
         self.prefetched_for = Some(cur_id);
         let dur = item.track.duration_secs.map(|d| d as f64);
 
-        // Local file or cached stream URL: attach immediately with zero blocking.
+        // Local file, LRU disk audio cache, or RAM-cached stream URL: attach immediately.
         if item.track.is_local() {
             let path = item.track.source_url.clone();
             if std::path::Path::new(&path).is_file() && self.backend.load_next(&path, dur).is_ok() {
                 self.pending_next = Some(PendingNext {
                     item_id: item.item_id,
                 });
+                self.prefetch_hits = self.prefetch_hits.saturating_add(1);
+            }
+            return;
+        }
+        if let Some(cached_path) =
+            crate::player::audio_cache::lookup(&self.paths, &item.track.source_id)
+        {
+            let p = cached_path.to_string_lossy().to_string();
+            if self.backend.load_next(&p, dur).is_ok() {
+                self.pending_next = Some(PendingNext {
+                    item_id: item.item_id,
+                });
+                self.prefetch_hits = self.prefetch_hits.saturating_add(1);
+                self.audio_cache_hits = self.audio_cache_hits.saturating_add(1);
             }
             return;
         }
@@ -972,11 +1002,13 @@ impl Reducer {
                 self.pending_next = Some(PendingNext {
                     item_id: item.item_id,
                 });
+                self.prefetch_hits = self.prefetch_hits.saturating_add(1);
             }
             return;
         }
 
-        // Resolve via yt-dlp on a background thread so pause/vol/seek/F8 NEVER stall!
+        // Resolve via yt-dlp on a background thread (with 1 retry on transient error)
+        // so pause/vol/seek/F8 NEVER stall!
         let (tx, rx) = channel();
         let canonical = item.track.source_url.clone();
         let vid = item.track.source_id.clone();
@@ -985,26 +1017,38 @@ impl Reducer {
         std::thread::Builder::new()
             .name("ode-prefetch".to_string())
             .spawn(move || {
-                let out = match resolve_stream_url(&canonical) {
-                    Ok(source) => Some(PrefetchDone {
-                        for_item_id: cur_id,
-                        next_item_id,
-                        video_id: vid,
-                        source,
-                        duration: dur,
-                    }),
-                    Err(e) => {
-                        crate::config::append_log(
-                            &paths_pf,
-                            &format!(
-                                "prefetch_failed item={next_item_id} track={vid} code={} msg={}",
-                                e.code(),
-                                e.message()
-                            ),
-                        );
-                        None
+                let mut out = None;
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        std::thread::sleep(Duration::from_millis(350));
                     }
-                };
+                    match resolve_stream_url(&canonical) {
+                        Ok(source) => {
+                            out = Some(PrefetchDone {
+                                for_item_id: cur_id,
+                                next_item_id,
+                                video_id: vid.clone(),
+                                source,
+                                duration: dur,
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            crate::config::append_log(
+                                &paths_pf,
+                                &format!(
+                                    "prefetch_failed attempt={}/2 item={next_item_id} track={vid} code={} msg={}",
+                                    attempt + 1,
+                                    e.code(),
+                                    e.message()
+                                ),
+                            );
+                            if !e.retryable() {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let _ = tx.send(out);
             })
             .ok();
@@ -2200,10 +2244,13 @@ impl Reducer {
                     });
 
                 // Never block the reducer thread on YT Music HTTP calls during `for_you`.
-                // When the local pool is short or mood pivoted, expand candidates on a
-                // background thread and upsert them into SQLite for immediate reuse.
-                if candidates.len() < count || pivot_needed {
+                // Refresh from YT Music when local pool is short, mood pivoted, or cache is >5 min old.
+                let needs_fresh_yt = candidates.len() < count
+                    || pivot_needed
+                    || now.saturating_sub(self.last_for_you_fetch_at) >= 300;
+                if needs_fresh_yt {
                     if let Some(seed_id) = seed {
+                        self.last_for_you_fetch_at = now;
                         let extra_target = count.saturating_mul(2).min(40);
                         let mood_bg = mood.clone();
                         let tx = self.req_tx.clone();
@@ -3351,6 +3398,13 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             np_tx,
             req_tx: reducer_req_tx,
             enrich_in_flight: Vec::new(),
+            last_for_you_fetch_at: 0,
+            last_rpc_latency_us: 0,
+            last_load_to_play_ms: None,
+            load_started_at: None,
+            prefetch_hits: 0,
+            prefetch_misses: 0,
+            audio_cache_hits: 0,
         };
         // Auto-enrich restored bare current track on boot (e.g. raw video ID).
         if let Some(cur) = reducer.app.current_item().map(|q| q.track.clone()) {
@@ -3376,7 +3430,9 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     params,
                     reply,
                 }) => {
+                    let rpc_t0 = Instant::now();
                     let (resp, shutdown_after) = reducer.handle(&method, &params, reply.clone());
+                    reducer.last_rpc_latency_us = rpc_t0.elapsed().as_micros() as u64;
                     if let Some(r) = resp {
                         let _ = reply.send(r);
                     }
@@ -3394,8 +3450,14 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
                     }
                 }
                 Ok(Msg::ForYouCandidates(tracks)) => {
+                    let mut added = 0usize;
                     for t in tracks {
-                        let _ = reducer.db.upsert_track(&t);
+                        if reducer.db.upsert_track(&t).is_ok() {
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        reducer.emit("for_you_updated", json!({ "added": added }));
                     }
                 }
                 Ok(Msg::EnrichedTrack(track)) => {

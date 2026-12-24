@@ -27,6 +27,9 @@ pub struct AppState {
     /// Whether the current track instance already used its one 403 re-resolve.
     pub current_retried: bool,
     pub next_item_id: i64,
+    /// Pre-rolled upcoming item_id chosen by `plan_next_index` (used for
+    /// zero-gap prefetch in shuffle mode so what gets prefetched is what plays).
+    pub planned_next_id: Option<i64>,
 }
 
 impl Default for AppState {
@@ -47,6 +50,7 @@ impl Default for AppState {
             current_history_id: None,
             current_retried: false,
             next_item_id: 1,
+            planned_next_id: None,
         }
     }
 }
@@ -82,6 +86,7 @@ impl AppState {
         self.position_secs = position_secs;
         self.current_retried = false;
         self.current_history_id = None;
+        self.planned_next_id = None;
     }
 
     pub fn add_item(&mut self, track: Track, origin: &str, next: bool) -> QueueItem {
@@ -157,6 +162,7 @@ impl AppState {
             self.current_item_id = None;
             self.position_secs = 0.0;
             self.state = PlayState::Stopped;
+            self.planned_next_id = None;
         }
         self.reindex();
     }
@@ -179,7 +185,40 @@ impl AppState {
             let j = (next_rand() % ((i + 1) as u64)) as usize;
             self.queue.swap(i, j);
         }
+        self.planned_next_id = None;
         self.reindex();
+    }
+
+    /// Choose and remember the upcoming track index for prefetching.
+    /// In shuffle mode, locks in a random other item once so the exact
+    /// prefetched track is what `advance_after_eof` plays (0 ms gap).
+    pub fn plan_next_index(&mut self, seed: u64) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if self.repeat == RepeatMode::One {
+            return self.current_index();
+        }
+        if self.shuffle && self.queue.len() > 1 {
+            if let Some(pid) = self.planned_next_id {
+                if Some(pid) != self.current_item_id {
+                    if let Some(idx) = self.queue.iter().position(|q| q.item_id == pid) {
+                        return Some(idx);
+                    }
+                }
+            }
+            let picked = self.next_index(seed)?;
+            self.planned_next_id = Some(self.queue[picked].item_id);
+            return Some(picked);
+        }
+        let cur = self.current_index()?;
+        if cur + 1 < self.queue.len() {
+            Some(cur + 1)
+        } else if self.repeat == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     /// Manual "next" selection. With shuffle on, picks a pseudo-random
@@ -227,6 +266,13 @@ impl AppState {
             return self.current_index();
         }
         if self.shuffle && self.queue.len() > 1 {
+            if let Some(pid) = self.planned_next_id {
+                if Some(pid) != self.current_item_id {
+                    if let Some(idx) = self.queue.iter().position(|q| q.item_id == pid) {
+                        return Some(idx);
+                    }
+                }
+            }
             let seed = now_unix() as u64 ^ 0xa5a5_1234;
             return self.next_index(seed);
         }
@@ -421,5 +467,27 @@ mod tests {
         s.clear(false);
         assert!(s.queue.is_empty());
         assert_eq!(s.current_item_id, None);
+    }
+
+    #[test]
+    fn shuffle_plan_next_matches_advance_after_eof() {
+        let mut s = AppState::default();
+        let a = item(&mut s, "AAAAAAAAAAA");
+        item(&mut s, "BBBBBBBBBBB");
+        item(&mut s, "CCCCCCCCCCC");
+        item(&mut s, "DDDDDDDDDDD");
+        s.set_current(Some(a.item_id), 0.0);
+        s.shuffle = true;
+
+        let planned = s.plan_next_index(42).expect("must plan a track");
+        assert_ne!(planned, 0, "shuffle must pick another track");
+        // Calling plan_next_index again with a different seed stays locked.
+        assert_eq!(s.plan_next_index(999), Some(planned));
+        // advance_after_eof plays the exact track that was prefetched.
+        assert_eq!(s.advance_after_eof(), Some(planned));
+        // Changing current track clears planned_next_id.
+        let next_id = s.queue[planned].item_id;
+        s.set_current(Some(next_id), 0.0);
+        assert_eq!(s.planned_next_id, None);
     }
 }
