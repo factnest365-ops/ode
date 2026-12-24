@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Build macOS release binary
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify before release
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build and package release binary
+        run: |
+          cargo build --release
+          mkdir -p dist
+          cp target/release/ode dist/ode
+          tar -czf "dist/ode-${GITHUB_REF_NAME}-macos.tar.gz" -C dist ode
+          shasum -a 256 "dist/ode-${GITHUB_REF_NAME}-macos.tar.gz" > "dist/ode-${GITHUB_REF_NAME}-macos.tar.gz.sha256"
+          ls -lh dist/
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ode-*.tar.gz
+            dist/ode-*.tar.gz.sha256
