@@ -1,0 +1,292 @@
+//! Error-driven integration invariants: ensure core capabilities are actually
+//! wired into production call sites (ignoring `#[cfg(test)]` modules and line comments).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn collect_rs_files(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path: PathBuf = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, root, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Ok(content) = fs::read_to_string(&path) {
+                out.insert(rel, content);
+            }
+        }
+    }
+}
+
+/// Remove `#[cfg(test)]` items (modules/functions) and `//` line comments so
+/// unit tests and prose comments never count as production callers.
+fn strip_cfg_test_and_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut skipping_block = false;
+    let mut brace_depth: i32 = 0;
+    let mut saw_open_brace = false;
+    let mut pending_cfg_test = false;
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+
+        if skipping_block {
+            let code = strip_line_comment(line);
+            for ch in code.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_open_brace = true;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if saw_open_brace && brace_depth <= 0 {
+                skipping_block = false;
+                brace_depth = 0;
+                saw_open_brace = false;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("#[cfg(test)]") {
+            pending_cfg_test = true;
+            // Handle inline `#[cfg(test)] mod tests {` on the same line.
+            let after_attr = trimmed.trim_start_matches("#[cfg(test)]").trim();
+            if !after_attr.is_empty() {
+                if after_attr.ends_with(';') && !after_attr.contains('{') {
+                    pending_cfg_test = false;
+                    continue;
+                }
+                pending_cfg_test = false;
+                skipping_block = true;
+                brace_depth = 0;
+                saw_open_brace = false;
+                for ch in strip_line_comment(after_attr).chars() {
+                    if ch == '{' {
+                        brace_depth += 1;
+                        saw_open_brace = true;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                    }
+                }
+                if saw_open_brace && brace_depth <= 0 {
+                    skipping_block = false;
+                    brace_depth = 0;
+                    saw_open_brace = false;
+                }
+            }
+            continue;
+        }
+
+        if pending_cfg_test {
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            pending_cfg_test = false;
+            if trimmed.ends_with(';') && !trimmed.contains('{') {
+                continue;
+            }
+            skipping_block = true;
+            brace_depth = 0;
+            saw_open_brace = false;
+            for ch in strip_line_comment(line).chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                    saw_open_brace = true;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if saw_open_brace && brace_depth <= 0 {
+                skipping_block = false;
+                brace_depth = 0;
+                saw_open_brace = false;
+            }
+            continue;
+        }
+
+        let code = strip_line_comment(line);
+        if !code.trim().is_empty() {
+            out.push_str(code);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn has_ident_outside(files: &BTreeMap<String, String>, symbol: &str, excluded: &[&str]) -> bool {
+    files.iter().any(|(path, prod_src)| {
+        !excluded.contains(&path.as_str()) && contains_ident(prod_src, symbol)
+    })
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let h = haystack.as_bytes();
+    let n = ident.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + n.len() <= h.len() {
+        if &h[i..i + n.len()] == n {
+            let left_ok = i == 0 || !is_word(h[i - 1]);
+            let right_ok = i + n.len() == h.len() || !is_word(h[i + n.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn load_prod_src() -> BTreeMap<String, String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut raw = BTreeMap::new();
+    collect_rs_files(&root.join("src"), &root, &mut raw);
+    raw.into_iter()
+        .map(|(k, v)| (k, strip_cfg_test_and_comments(&v)))
+        .collect()
+}
+
+#[test]
+fn strip_cfg_test_removes_tests_but_keeps_prod() {
+    let sample = r#"
+pub fn real_fn() -> i32 {
+    // fake_comment_call()
+    42
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn t() {
+        let _ = test_only_call();
+    }
+}
+"#;
+    let prod = strip_cfg_test_and_comments(sample);
+    assert!(contains_ident(&prod, "real_fn"));
+    assert!(!contains_ident(&prod, "fake_comment_call"));
+    assert!(!contains_ident(&prod, "test_only_call"));
+}
+
+#[test]
+fn core_capabilities_have_production_callers() {
+    let files = load_prod_src();
+    assert!(!files.is_empty(), "expected Rust sources under src/");
+
+    let checks: &[(&str, &[&str], &str)] = &[
+        (
+            "browse_home",
+            &["src/ytmusic/mod.rs", "src/ytmusic/home.rs"],
+            "wire self.yt.browse_home() into the \"home\" RPC handler in src/daemon/server.rs",
+        ),
+        (
+            "browse_explore",
+            &["src/ytmusic/mod.rs", "src/ytmusic/explore.rs"],
+            "wire self.yt.browse_explore() into the \"explore\" RPC handler in src/daemon/server.rs",
+        ),
+        (
+            "ingest_shelf_bootstrap",
+            &["src/taste/distill.rs"],
+            "call taste::distill::ingest_shelf_bootstrap from src/daemon/server.rs \"home\" handler",
+        ),
+        (
+            "rank_shelf_cards",
+            &["src/taste/distill.rs"],
+            "call taste::distill::rank_shelf_cards from src/daemon/server.rs \"home\" handler",
+        ),
+        (
+            "EnvelopeMeter",
+            &["src/player/envelope.rs"],
+            "wire EnvelopeMeter into src/player/engine.rs",
+        ),
+        (
+            "collect_art_slots",
+            &["src/ui/views/home.rs"],
+            "call views::home::collect_art_slots from src/ui/mod.rs draw loop",
+        ),
+        (
+            "render_wave_bars",
+            &["src/player/envelope.rs"],
+            "call render_wave_bars from src/ui/views/footer.rs",
+        ),
+    ];
+
+    for (symbol, excluded, hint) in checks {
+        assert!(
+            has_ident_outside(&files, symbol, excluded),
+            "ORPHANED CAPABILITY `{symbol}` has no production caller outside {excluded:?}. Fix: {hint}"
+        );
+    }
+
+    // `extract_accent_rgb`: either called directly outside `src/ui/fx.rs`, OR
+    // called in prod inside `src/ui/fx.rs` via `extract_accent_from_png`, which
+    // itself is called outside `src/ui/fx.rs`.
+    let direct_accent = has_ident_outside(&files, "extract_accent_rgb", &["src/ui/fx.rs"]);
+    let fx_prod = files.get("src/ui/fx.rs").map(String::as_str).unwrap_or("");
+    let wrapped_accent = contains_ident(fx_prod, "extract_accent_rgb")
+        && contains_ident(fx_prod, "extract_accent_from_png")
+        && has_ident_outside(&files, "extract_accent_from_png", &["src/ui/fx.rs"]);
+    assert!(
+        direct_accent || wrapped_accent,
+        "ORPHANED CAPABILITY `extract_accent_rgb` has no production caller outside src/ui/fx.rs (nor via extract_accent_from_png). Fix: call fx::extract_accent_from_png from src/ui/mod.rs when the hero PNG is cached"
+    );
+}
+
+#[test]
+fn home_and_explore_rpc_wired_in_ui_and_daemon() {
+    let files = load_prod_src();
+    let ui_mod = files.get("src/ui/mod.rs").expect("missing src/ui/mod.rs");
+    let server = files
+        .get("src/daemon/server.rs")
+        .expect("missing src/daemon/server.rs");
+
+    for action in ["\"home\"", "\"explore\""] {
+        assert!(
+            ui_mod.contains(action),
+            "ORPHANED RPC ACTION {action} missing in src/ui/mod.rs. Fix: fetch and handle {action} ActionOutcome in src/ui/mod.rs"
+        );
+        assert!(
+            server.contains(action),
+            "ORPHANED RPC ACTION {action} missing in src/daemon/server.rs. Fix: add {action} handler in src/daemon/server.rs"
+        );
+    }
+}

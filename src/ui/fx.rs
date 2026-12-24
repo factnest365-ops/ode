@@ -298,6 +298,35 @@ pub fn extract_accent_rgb(rgb_bytes: &[u8]) -> (u8, u8, u8) {
     (avg_r, avg_g, avg_b)
 }
 
+/// Extract a dominant vibrant RGB accent from a local PNG file via `ffmpeg`.
+/// Falls back gracefully to [`DEFAULT_ACCENT_RGB`] if `ffmpeg` is missing or fails.
+pub fn extract_accent_from_png(png_path: &std::path::Path) -> (u8, u8, u8) {
+    let Ok(output) = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-i",
+            &png_path.to_string_lossy(),
+            "-vf",
+            "scale=16:16",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return DEFAULT_ACCENT_RGB;
+    };
+    if output.status.success() && !output.stdout.is_empty() {
+        extract_accent_rgb(&output.stdout)
+    } else {
+        DEFAULT_ACCENT_RGB
+    }
+}
+
 fn cell_hash(x: u16, y: u16) -> f32 {
     let mut n = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);

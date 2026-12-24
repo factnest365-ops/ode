@@ -154,6 +154,14 @@ fn spawn_for_you_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
     spawn_human_action(paths, action_tx, "for_you", json!({ "count": 25 }));
 }
 
+fn spawn_home_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    spawn_human_action(paths, action_tx, "home", json!({}));
+}
+
+fn spawn_explore_refresh(paths: &Paths, action_tx: &Sender<ActionOutcome>) {
+    spawn_human_action(paths, action_tx, "explore", json!({}));
+}
+
 /// Attach the interactive TUI to the running daemon over Unix socket.
 pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let client = SocketClient::new(paths.clone());
@@ -180,16 +188,21 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     spawn_lyrics_refresh(&state, paths, &action_tx);
     spawn_playlists_refresh(paths, &action_tx);
     spawn_for_you_refresh(paths, &action_tx);
+    spawn_home_refresh(paths, &action_tx);
     let mode = ColorMode::detect();
     let use_kitty_art = kitty_art::supports_kitty_graphics();
     let cache_dir = paths.cache_dir.clone();
     let mut last_art_url: Option<String> = None;
+    let mut last_accent_url: Option<String> = None;
     let mut cached_art_path: Option<(String, std::path::PathBuf)> = None;
     let mut last_art_state: Option<(String, u16, u16, u16, u16)> = None;
     let mut art_visible = false;
     let mut hits = hit::HitMap::new();
     let mut fx = fx::StudioFx::new_with_intro();
     let mut art_pool = art_grid::ArtGridPool::new(24);
+    let mut in_flight_grid_art: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let (grid_art_tx, grid_art_rx) = channel::<String>();
     let mut last_tick = std::time::Instant::now();
     let mut pending_art: Option<(
         String,
@@ -477,6 +490,18 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                         Some(format!("Created playlist: {name}"));
                                     spawn_playlists_refresh(paths, &action_tx);
                                 }
+                                "home" | "explore" => {
+                                    if let Some(arr) = d.get("shelves").and_then(Value::as_array) {
+                                        let shelves: Vec<crate::ytmusic::home::HomeShelf> = arr
+                                            .iter()
+                                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                                            .collect();
+                                        if !shelves.is_empty() || outcome.method == "home" {
+                                            state.home_shelves = shelves;
+                                            state.home_scroll = 0;
+                                        }
+                                    }
+                                }
                                 "audit" => {
                                     if let Some(arr) = d.get("items").and_then(Value::as_array) {
                                         state.audit_log = arr
@@ -520,6 +545,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 .map_err(|e| format!("draw error: {e}"))?;
 
             if use_kitty_art {
+                while let Ok(done_url) = grid_art_rx.try_recv() {
+                    in_flight_grid_art.remove(&done_url);
+                }
+
                 let full_area = ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1);
                 // Virtualized inline card art pool (Home Bento shelves only; cleared when leaving Home).
                 let grid_slots = if state.tab == ActiveTab::NowPlaying
@@ -531,7 +560,28 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 } else {
                     Vec::new()
                 };
-                let (to_draw, to_evict) = art_pool.sync_visible(&grid_slots);
+
+                // Only commit slots whose PNG is already cached on disk so newly
+                // downloaded thumbnails are NEVER permanently skipped by the pool.
+                let mut ready_slots = Vec::with_capacity(grid_slots.len());
+                for slot in grid_slots {
+                    if kitty_art::cached_art_png_sized(&cache_dir, &slot.url, slot.size_px)
+                        .is_some()
+                    {
+                        ready_slots.push(slot);
+                    } else if in_flight_grid_art.insert(slot.url.clone()) {
+                        let cd = cache_dir.clone();
+                        let u_bg = slot.url.clone();
+                        let sz = slot.size_px;
+                        let gtx = grid_art_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = kitty_art::ensure_art_png_sized(&cd, &u_bg, sz);
+                            let _ = gtx.send(u_bg);
+                        });
+                    }
+                }
+
+                let (to_draw, to_evict) = art_pool.sync_visible(&ready_slots);
                 if !to_evict.is_empty() {
                     art_grid::emit_slot_clear_commands(terminal.backend_mut(), &to_evict);
                 }
@@ -548,13 +598,6 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                             slot.rect.height,
                             id,
                         );
-                    } else {
-                        let cd = cache_dir.clone();
-                        let u_bg = slot.url.clone();
-                        let sz = slot.size_px;
-                        std::thread::spawn(move || {
-                            let _ = kitty_art::ensure_art_png_sized(&cd, &u_bg, sz);
-                        });
                     }
                 }
 
@@ -573,6 +616,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                     if let Some(u) = cur_url.clone() {
                         // Fast path: cached PNG paints synchronously on frame 1!
                         if let Some(p) = kitty_art::cached_art_png_sized(&cache_dir, &u, art_px) {
+                            if last_accent_url.as_deref() != Some(u.as_str()) {
+                                state.accent_rgb = fx::extract_accent_from_png(&p);
+                                last_accent_url = Some(u.clone());
+                            }
                             cached_art_path = Some((u, p));
                         } else {
                             let (atx, arx) = std::sync::mpsc::channel();
@@ -594,6 +641,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                         let key = u.clone();
                         pending_art = None;
                         if let Some(p) = opt_path {
+                            if last_accent_url.as_deref() != Some(key.as_str()) {
+                                state.accent_rgb = fx::extract_accent_from_png(&p);
+                                last_accent_url = Some(key.clone());
+                            }
                             cached_art_path = Some((key, p));
                         }
                     }
@@ -627,7 +678,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
 
             let poll_ms = if fx.intro_active() || state.state == crate::types::PlayState::Playing {
                 33
-            } else if pending_art.is_some() {
+            } else if pending_art.is_some() || !in_flight_grid_art.is_empty() {
                 40
             } else {
                 500
@@ -729,9 +780,12 @@ fn handle_mouse(
                     state.queue_focus = tab == ActiveTab::Queue;
                     match tab {
                         ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                        ActiveTab::ForYou if state.for_you_items.is_empty() => {
-                            state.for_you_loading = true;
-                            spawn_for_you_refresh(paths, action_tx);
+                        ActiveTab::ForYou => {
+                            spawn_explore_refresh(paths, action_tx);
+                            if state.for_you_items.is_empty() {
+                                state.for_you_loading = true;
+                                spawn_for_you_refresh(paths, action_tx);
+                            }
                         }
                         ActiveTab::Library => spawn_library_refresh(paths, action_tx),
                         ActiveTab::Activity => spawn_activity_refresh(paths, action_tx),
@@ -1289,6 +1343,7 @@ fn handle_key(
         KeyCode::Char('4') | KeyCode::Char('F') => {
             state.tab = ActiveTab::ForYou;
             state.queue_focus = false;
+            spawn_explore_refresh(paths, action_tx);
             if state.for_you_items.is_empty() && !state.for_you_loading {
                 state.for_you_loading = true;
                 spawn_for_you_refresh(paths, action_tx);
@@ -1297,6 +1352,10 @@ fn handle_key(
         KeyCode::Char('R') if state.tab == ActiveTab::ForYou => {
             state.for_you_loading = true;
             spawn_for_you_refresh(paths, action_tx);
+            spawn_explore_refresh(paths, action_tx);
+        }
+        KeyCode::Char('R') if state.tab == ActiveTab::NowPlaying => {
+            spawn_home_refresh(paths, action_tx);
         }
         KeyCode::Char('5') => {
             state.tab = ActiveTab::Browse;

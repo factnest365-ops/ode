@@ -326,6 +326,7 @@ impl Reducer {
         let (daemon_kb, decoder_kb) = rss_for(std::process::id(), &self.backend.child_pids());
         let daemon_fp_kb = phys_footprint_kb(std::process::id());
         let (cache_files, cache_bytes) = crate::player::audio_cache::stats(&self.paths);
+        let env = self.backend.envelope();
         let current = self.app.current_item().map(Self::item_json);
         json!({
             "state": self.app.state.as_str(),
@@ -342,6 +343,8 @@ impl Reducer {
             "current_item_id": self.app.current_item_id,
             "current": current,
             "sleep_until": self.app.sleep_until,
+            "audio_bands": env.bands,
+            "audio_active": env.active,
             "pid": std::process::id(),
             "rss_kb": daemon_kb,
             "daemon_rss_kb": daemon_kb,
@@ -2205,6 +2208,70 @@ impl Reducer {
                         Err(e) => err(e.code(), &e.message(), e.retryable()),
                     }
                 }
+            }
+            "home" => {
+                let now = crate::types::now_unix();
+                let (mut shelves, online) = match self.yt.browse_home() {
+                    Ok(fetched) => {
+                        let _ = crate::taste::distill::ingest_shelf_bootstrap(
+                            self.db.conn(),
+                            &fetched,
+                            now,
+                        );
+                        (fetched, true)
+                    }
+                    Err(_) => (Vec::new(), false),
+                };
+                let (local_events, artist_scores) =
+                    match crate::taste::taste_status(self.db.conn(), now) {
+                        Ok(st) => {
+                            let scores: std::collections::HashMap<String, f64> = st
+                                .top_artists
+                                .into_iter()
+                                .map(|a| (a.entity_key, a.score))
+                                .collect();
+                            (st.events_count, scores)
+                        }
+                        Err(_) => (0, std::collections::HashMap::new()),
+                    };
+                let mode = crate::taste::distill::decide_taste_mode(local_events, online);
+                for shelf in &mut shelves {
+                    shelf.items =
+                        crate::taste::distill::rank_shelf_cards(&shelf.items, &artist_scores, mode);
+                }
+                let mode_str = match mode {
+                    crate::taste::distill::TasteMode::Cold => "cold",
+                    crate::taste::distill::TasteMode::Warm => "warm",
+                    crate::taste::distill::TasteMode::Owned => "owned",
+                };
+                ok(json!({
+                    "mode": mode_str,
+                    "offline": !online,
+                    "shelves": shelves,
+                }))
+            }
+            "explore" => {
+                let now = crate::types::now_unix();
+                let top_artists: Vec<String> = crate::taste::taste_status(self.db.conn(), now)
+                    .map(|st| st.top_artists.into_iter().map(|a| a.entity_key).collect())
+                    .unwrap_or_default();
+                let mood = params
+                    .get("mood")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(self.active_mood.as_deref());
+                let queries =
+                    crate::ytmusic::explore::build_niche_explore_queries(&top_artists, mood);
+                let (shelves, offline) = match self.yt.browse_explore() {
+                    Ok(fetched) => (fetched, false),
+                    Err(_) => (Vec::new(), true),
+                };
+                ok(json!({
+                    "offline": offline,
+                    "queries": queries,
+                    "shelves": shelves,
+                }))
             }
             "for_you" => {
                 let count = params
