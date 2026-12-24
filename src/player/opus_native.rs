@@ -5,20 +5,131 @@
 //! Transparently falls back to `ffmpeg` for non-WebM codecs, EQ presets, speed != 1.0x,
 //! or if any header/range error occurs.
 
+use crate::config::Paths;
+use crate::player::audio_cache;
 use crate::player::backend::AudioSettings;
 use crate::player::decoder::{Decoder, CHANNELS, CHANNEL_BOUND, CHUNK_FRAMES, SAMPLE_RATE};
 use crate::types::EqPreset;
 use matroska_demuxer::{Frame, MatroskaFile, TrackType};
 use rusty_opus::OpusDecoder;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const RANGE_CHUNK_BYTES: usize = 512 * 1024; // 512 KiB single reusable HTTP window (~32 s of Opus)
 const MAX_OPUS_FRAME_SAMPLES: usize = 5760; // 120 ms @ 48 kHz
 const MAX_RANGE_RETRIES: usize = 3;
+
+fn pending_cache_targets() -> &'static Mutex<HashMap<String, (Paths, String)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (Paths, String)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Associate an upcoming HTTP WebM/Opus stream URL with its logical cache key
+/// (e.g. YouTube video ID) so `HttpRangeReader` writes through to disk with zero
+/// extra RAM buffer. Bounded to 8 pending entries.
+pub fn register_cache_target(source: &str, paths: &Paths, key: &str) {
+    if !audio_cache::enabled()
+        || (!source.starts_with("http://") && !source.starts_with("https://"))
+    {
+        return;
+    }
+    if let Ok(mut map) = pending_cache_targets().lock() {
+        if map.len() >= 8 {
+            map.clear();
+        }
+        map.insert(source.to_string(), (paths.clone(), key.to_string()));
+    }
+}
+
+fn take_cache_target(source: &str) -> Option<(Paths, String)> {
+    pending_cache_targets().lock().ok()?.remove(source)
+}
+
+struct CacheWriter {
+    paths: Paths,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    file: Option<std::fs::File>,
+    written: u64,
+    total_len: u64,
+    committed: bool,
+}
+
+impl CacheWriter {
+    fn maybe_start(target: Option<(Paths, String)>, total_len: Option<u64>) -> Option<Self> {
+        let (paths, key) = target?;
+        let total = total_len?;
+        let (tmp_path, final_path, file) = audio_cache::start_part_file(&paths, &key)?;
+        Some(CacheWriter {
+            paths,
+            tmp_path,
+            final_path,
+            file: Some(file),
+            written: 0,
+            total_len: total,
+            committed: false,
+        })
+    }
+
+    /// Feed a downloaded window. Returns `false` if the stream became
+    /// non-sequential (seek ahead) or errored, in which case the caller should
+    /// drop this writer and remove the partial file.
+    fn write_window(&mut self, start: u64, data: &[u8]) -> bool {
+        if self.committed {
+            return true;
+        }
+        if start < self.written {
+            // Re-reading an already-written window (e.g. header probe overlap): ignore.
+            let end = start.saturating_add(data.len() as u64);
+            if end <= self.written {
+                return true;
+            }
+            let skip = (self.written - start) as usize;
+            return self.append(&data[skip..]);
+        }
+        if start > self.written {
+            // Seeked past cached frontier; abort write-through to avoid sparse holes.
+            return false;
+        }
+        self.append(data)
+    }
+
+    fn append(&mut self, data: &[u8]) -> bool {
+        let Some(ref mut f) = self.file else {
+            return false;
+        };
+        if f.write_all(data).is_err() {
+            return false;
+        }
+        self.written = self.written.saturating_add(data.len() as u64);
+        if self.written == self.total_len {
+            let _ = f.flush();
+            self.file = None;
+            audio_cache::commit_part_file(
+                &self.paths,
+                &self.tmp_path,
+                &self.final_path,
+                self.total_len,
+            );
+            self.committed = true;
+        }
+        true
+    }
+}
+
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
 
 /// True when this source + settings can run on the zero-subprocess Rust Opus path.
 pub fn is_native_opus_candidate(source: &str, settings: &AudioSettings) -> bool {
@@ -67,7 +178,7 @@ fn parse_clen(url: &str) -> Option<u64> {
 pub(crate) fn is_retryable_range_status(code: u16) -> bool {
     matches!(code, 429 | 500 | 502 | 503 | 504)
 }
-/// Sliding-window `Read + Seek` adapter over HTTP byte ranges (single 256 KiB buffer).
+/// Sliding-window `Read + Seek` adapter over HTTP byte ranges (single 512 KiB buffer).
 struct HttpRangeReader {
     agent: ureq::Agent,
     url: String,
@@ -76,15 +187,17 @@ struct HttpRangeReader {
     buf: Vec<u8>,
     buf_start: u64,
     buf_len: usize,
+    cache_writer: Option<CacheWriter>,
 }
 
 impl HttpRangeReader {
-    fn new(url: String) -> io::Result<Self> {
+    fn new(url: String, cache_target: Option<(Paths, String)>) -> io::Result<Self> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(6))
             .timeout(Duration::from_secs(12))
             .build();
         let total_len = parse_clen(&url);
+        let cache_writer = CacheWriter::maybe_start(cache_target, total_len);
         let mut r = HttpRangeReader {
             agent,
             url,
@@ -93,6 +206,7 @@ impl HttpRangeReader {
             buf: vec![0u8; RANGE_CHUNK_BYTES],
             buf_start: 0,
             buf_len: 0,
+            cache_writer,
         };
         // Prime first window so header parsing fails fast (allowing ffmpeg fallback).
         r.fetch_window(0)?;
@@ -182,6 +296,11 @@ impl HttpRangeReader {
             if filled > 0 {
                 self.buf_start = start;
                 self.buf_len = filled;
+                if let Some(ref mut cw) = self.cache_writer {
+                    if !cw.write_window(start, &self.buf[..filled]) {
+                        self.cache_writer = None;
+                    }
+                }
                 return Ok(());
             }
             last_err =
@@ -241,7 +360,7 @@ impl Seek for HttpRangeReader {
 }
 
 enum MediaSource {
-    Http(HttpRangeReader),
+    Http(Box<HttpRangeReader>),
     File(std::fs::File),
 }
 
@@ -347,10 +466,16 @@ pub fn spawn_native_opus(
                 }
             };
 
+            let cache_target = if start_pos_secs <= 0.05 {
+                take_cache_target(&source_owned)
+            } else {
+                let _ = take_cache_target(&source_owned);
+                None
+            };
             let reader =
                 if source_owned.starts_with("http://") || source_owned.starts_with("https://") {
-                    match HttpRangeReader::new(source_owned.clone()) {
-                        Ok(r) => MediaSource::Http(r),
+                    match HttpRangeReader::new(source_owned.clone(), cache_target) {
+                        Ok(r) => MediaSource::Http(Box::new(r)),
                         Err(e) => return fail(format!("http open: {e}")),
                     }
                 } else {
@@ -586,5 +711,43 @@ mod tests {
             tail.contains("file open") || tail.contains("webm open"),
             "stderr_tail should explain open failure, got: {tail}"
         );
+    }
+
+    #[test]
+    fn cache_writer_commits_sequential_and_drops_on_seek_ahead() {
+        let base = std::env::temp_dir().join(format!("ode-cw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = Paths {
+            config_dir: base.join("config"),
+            state_dir: base.join("state"),
+            cache_dir: base.join("cache"),
+        };
+        paths.ensure().unwrap();
+
+        // Sequential write-through commits cleanly.
+        let mut cw = CacheWriter::maybe_start(Some((paths.clone(), "seq123".into())), Some(10))
+            .expect("should start part file");
+        assert!(cw.write_window(0, b"12345"));
+        assert!(!cw.committed);
+        // Overlapping retry window is ignored safely.
+        assert!(cw.write_window(2, b"34567"));
+        assert!(!cw.committed);
+        assert!(cw.write_window(7, b"890"));
+        assert!(cw.committed);
+        drop(cw);
+        let saved = audio_cache::lookup(&paths, "seq123").expect("committed file must exist");
+        assert_eq!(std::fs::read(&saved).unwrap(), b"1234567890");
+
+        // Seek-ahead gap aborts and deletes .part on drop.
+        let mut cw2 = CacheWriter::maybe_start(Some((paths.clone(), "gap123".into())), Some(10))
+            .expect("should start part file");
+        let tmp = cw2.tmp_path.clone();
+        assert!(cw2.write_window(0, b"123"));
+        assert!(!cw2.write_window(6, b"789"));
+        drop(cw2);
+        assert!(!tmp.exists(), "incomplete .part file must be removed");
+        assert!(audio_cache::lookup(&paths, "gap123").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

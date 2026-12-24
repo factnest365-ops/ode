@@ -480,6 +480,13 @@ impl Reducer {
     fn finish_load_item(&mut self, item: &QueueItem, source: &str, pos: f64) -> Result<(), Fail> {
         let duration = item.track.duration_secs.map(|d| d as f64);
         self.app.set_current(Some(item.item_id), pos);
+        if source.starts_with("http://") || source.starts_with("https://") {
+            crate::player::opus_native::register_cache_target(
+                source,
+                &self.paths,
+                &item.track.source_id,
+            );
+        }
         self.backend
             .load(source, pos, duration)
             .map_err(Fail::from_backend)?;
@@ -930,6 +937,11 @@ impl Reducer {
                 if self.app.current_item_id == Some(pf.for_item_id) {
                     if !pf.video_id.is_empty() {
                         self.yt.cache_stream_url(&pf.video_id, pf.source.clone());
+                        crate::player::opus_native::register_cache_target(
+                            &pf.source,
+                            &self.paths,
+                            &pf.video_id,
+                        );
                     }
                     if self.backend.load_next(&pf.source, pf.duration).is_ok() {
                         self.pending_next = Some(PendingNext {
