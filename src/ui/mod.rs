@@ -289,6 +289,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                                         .and_then(Value::as_str)
                                                         .unwrap_or("")
                                                         .to_string(),
+                                                    artwork_url: it
+                                                        .get("artwork_url")
+                                                        .and_then(Value::as_str)
+                                                        .map(|s| s.to_string()),
                                                 })
                                             })
                                             .collect();
@@ -364,6 +368,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                                         .and_then(Value::as_str)
                                                         .unwrap_or("taste")
                                                         .to_string(),
+                                                    artwork_url: tr
+                                                        .get("artwork_url")
+                                                        .and_then(Value::as_str)
+                                                        .map(|s| s.to_string()),
                                                 })
                                             })
                                             .collect();
@@ -507,23 +515,27 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                     ratatui::layout::Rect::new(0, 0, drew_size.0, drew_size.1),
                     &state,
                 );
-                let cur_url = state
-                    .current
-                    .as_ref()
-                    .and_then(|c| c.track.artwork_url.clone());
+                let cur_url = state.active_artwork_url();
+                let art_px = kitty_art::preferred_art_size_px();
                 if cur_url != last_art_url {
                     last_art_url = cur_url.clone();
                     pending_art = None;
                     cached_art_path = None;
                     last_art_state = None;
                     if let Some(u) = cur_url.clone() {
-                        let (atx, arx) = std::sync::mpsc::channel();
-                        let cd = cache_dir.clone();
-                        let u_bg = u.clone();
-                        std::thread::spawn(move || {
-                            let _ = atx.send(kitty_art::ensure_art_png_sized(&cd, &u_bg, 256).ok());
-                        });
-                        pending_art = Some((u, arx));
+                        // Fast path: cached PNG paints synchronously on frame 1!
+                        if let Some(p) = kitty_art::cached_art_png_sized(&cache_dir, &u, art_px) {
+                            cached_art_path = Some((u, p));
+                        } else {
+                            let (atx, arx) = std::sync::mpsc::channel();
+                            let cd = cache_dir.clone();
+                            let u_bg = u.clone();
+                            std::thread::spawn(move || {
+                                let _ = atx
+                                    .send(kitty_art::ensure_art_png_sized(&cd, &u_bg, art_px).ok());
+                            });
+                            pending_art = Some((u, arx));
+                        }
                     } else if art_visible {
                         kitty_art::clear_kitty_art(terminal.backend_mut(), 777);
                         art_visible = false;
@@ -565,7 +577,9 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 }
             }
 
-            let poll_ms = if state.state == crate::types::PlayState::Playing {
+            let poll_ms = if pending_art.is_some() {
+                40
+            } else if state.state == crate::types::PlayState::Playing {
                 250
             } else {
                 500

@@ -99,6 +99,32 @@ pub fn ensure_art_png(cache_root: &Path, url: &str) -> Result<PathBuf, String> {
     ensure_art_png_sized(cache_root, url, 128)
 }
 
+/// Optimal cached PNG dimension for this host: `128px` for inline base64 hosts
+/// (`Herdr`/`Orca`, ~4x fewer chunks & faster first frame) and `256px` for
+/// zero-copy local file hosts (`Ghostty`/`Kitty`).
+pub fn preferred_art_size_px() -> u16 {
+    match preferred_transmit_mode() {
+        TransmitMode::DirectInline => 128,
+        TransmitMode::LocalFile => 256,
+    }
+}
+
+/// Pure disk-cache lookup (zero network, zero subprocess) so frame 1 paints
+/// cached cover art immediately without waiting for a background thread.
+pub fn cached_art_png_sized(cache_root: &Path, url: &str, size_px: u16) -> Option<PathBuf> {
+    let upgraded = upgrade_art_url(url);
+    let size = size_px.clamp(64, 512);
+    let cache = ArtworkCache::new(cache_root, DEFAULT_ART_CACHE_BYTES);
+    let png_path = cache
+        .dir()
+        .join(format!("{}_{}.png", stable_hash(&upgraded), size));
+    if png_path.is_file() {
+        Some(png_path)
+    } else {
+        None
+    }
+}
+
 /// Upgrade small YouTube Music thumbnail URLs (`=w120-h120...`) to crisp
 /// `=w544-h544` covers so hero artwork looks sharp inside Ghostty/Kitty.
 pub fn upgrade_art_url(url: &str) -> String {

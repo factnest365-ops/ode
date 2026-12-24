@@ -94,6 +94,8 @@ pub struct BrowseResult {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +153,8 @@ pub struct ForYouItem {
     pub artist: String,
     pub duration_secs: Option<i64>,
     pub reason: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -588,6 +592,28 @@ impl UiState {
 
     pub fn has_overlay(&self) -> bool {
         self.inspect_proposal || self.palette_open || self.help_open || self.queue_drawer_open
+    }
+
+    /// Cover art URL to display in the sidebar hero slot for the active tab:
+    /// selected search result on Browse, selected recommendation on Home/For You,
+    /// falling back to the currently playing track's artwork everywhere.
+    pub fn active_artwork_url(&self) -> Option<String> {
+        let tab_art = match self.tab {
+            ActiveTab::Browse => self
+                .browse_results
+                .get(self.browse_cursor)
+                .and_then(|r| r.artwork_url.clone()),
+            ActiveTab::NowPlaying | ActiveTab::ForYou => self
+                .for_you_items
+                .get(self.for_you_cursor)
+                .and_then(|r| r.artwork_url.clone()),
+            _ => None,
+        };
+        tab_art.or_else(|| {
+            self.current
+                .as_ref()
+                .and_then(|c| c.track.artwork_url.clone())
+        })
     }
 
     pub fn filtered_palette(&self) -> Vec<PaletteAction> {

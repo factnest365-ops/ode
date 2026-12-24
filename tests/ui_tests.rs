@@ -40,6 +40,7 @@ fn sample_state() -> UiState {
             id: "xyz".into(),
             title: "Instant Crush".into(),
             subtitle: "Daft Punk".into(),
+            artwork_url: None,
         }],
         library_items: vec![LibraryEntry {
             section: "like".into(),
@@ -252,7 +253,12 @@ fn for_you_view_renders_items_and_empty_state() {
         artist: "Daft Punk".into(),
         duration_secs: Some(345),
         reason: "rediscovery".into(),
+        artwork_url: Some("https://example.com/fy.jpg".into()),
     });
+    assert_eq!(
+        s.active_artwork_url().as_deref(),
+        Some("https://example.com/fy.jpg")
+    );
     term.draw(|f| render(f, &s, &theme)).unwrap();
     let txt = buffer_text(&term);
     assert!(txt.contains("Veridis Quo"));
@@ -339,6 +345,7 @@ fn hit_map_covers_all_controls_and_lists() {
         artist: "Daft Punk".into(),
         duration_secs: Some(337),
         reason: "favorite".into(),
+        artwork_url: None,
     });
 
     let mut hits = HitMap::new();
