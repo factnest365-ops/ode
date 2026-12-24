@@ -247,7 +247,7 @@ fn studio_queue_rail_toggle_and_artwork_layout() {
 fn for_you_view_renders_items_and_empty_state() {
     let theme = Theme::build(ThemeKind::Bakelite, ColorMode::TrueColor);
     let mut s = sample_state();
-    s.tab = ActiveTab::ForYou;
+    s.tab = ActiveTab::Explore;
     s.for_you_context = Some("evening · local taste".into());
 
     let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
@@ -371,7 +371,7 @@ fn hit_map_covers_all_controls_and_lists() {
         HitTarget::FocusSearch,
         HitTarget::ToggleRightPanel,
         HitTarget::NavTab(ActiveTab::NowPlaying),
-        HitTarget::NavTab(ActiveTab::ForYou),
+        HitTarget::NavTab(ActiveTab::Explore),
         HitTarget::NavTab(ActiveTab::Library),
         HitTarget::Playlist(7),
         HitTarget::NewPlaylist,

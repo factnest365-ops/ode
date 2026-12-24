@@ -1412,6 +1412,41 @@ impl Reducer {
                 }
                 ok(self.status_data())
             }
+            _ => {
+                let handled = self
+                    .handle_playback(norm_method, params, &reply)
+                    .or_else(|| self.handle_queue(norm_method, params))
+                    .or_else(|| self.handle_playlist(norm_method, params))
+                    .or_else(|| self.handle_discovery(norm_method, params, &reply))
+                    .or_else(|| self.handle_taste(norm_method, params, actor))
+                    .or_else(|| self.handle_meta_yt_safety(norm_method, params, actor));
+                match handled {
+                    Some(Some(v)) => v,
+                    Some(None) => {
+                        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+                        return (None, false);
+                    }
+                    None => err(
+                        "unknown_method",
+                        &format!("unknown method: {method}"),
+                        false,
+                    ),
+                }
+            }
+        };
+        // Touch activity on every handled request.
+        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
+        (Some(resp), shutdown_after)
+    }
+
+    fn handle_playback(
+        &mut self,
+        method: &str,
+        params: &Value,
+        reply: &Sender<Value>,
+    ) -> Option<Option<Value>> {
+        let reply = reply.clone();
+        let resp = match method {
             "play" => {
                 let input = params.get("input").and_then(|v| v.as_str());
                 match input {
@@ -1419,7 +1454,7 @@ impl Reducer {
                         Some(v) => v,
                         None => {
                             self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                            return (None, false);
+                            return Some(None);
                         }
                     },
                     Some(inp) => match self.resolve_input_or_query(inp) {
@@ -1444,7 +1479,7 @@ impl Reducer {
                             // Explicit user play: never silently skip to a different track on failure.
                             self.begin_load_at(idx, 0.0, 0, max, Some(reply), false);
                             self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                            return (None, false);
+                            return Some(None);
                         }
                         Err(f) => f.to_envelope(),
                     },
@@ -1455,7 +1490,7 @@ impl Reducer {
                 Some(v) => v,
                 None => {
                     self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                    return (None, false);
+                    return Some(None);
                 }
             },
             "toggle" => {
@@ -1473,7 +1508,7 @@ impl Reducer {
                         Some(v) => v,
                         None => {
                             self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                            return (None, false);
+                            return Some(None);
                         }
                     }
                 }
@@ -1553,7 +1588,7 @@ impl Reducer {
                         let max = self.app.queue.len().max(1);
                         self.begin_load_at(i, 0.0, 0, max, Some(reply), true);
                         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                        return (None, false);
+                        return Some(None);
                     }
                     None => err("not_found", "queue item not found", false),
                 }
@@ -1566,7 +1601,7 @@ impl Reducer {
                         let max = self.app.queue.len().max(1);
                         self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
                         self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                        return (None, false);
+                        return Some(None);
                     }
                     None => {
                         ok(json!({"state": self.app.state.as_str(), "message": "end of queue"}))
@@ -1583,7 +1618,7 @@ impl Reducer {
                             let max = self.app.queue.len().max(1);
                             self.begin_load_at(idx, 0.0, 0, max, Some(reply), true);
                             self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                            return (None, false);
+                            return Some(None);
                         }
                         None => self.do_seek_abs(0.0),
                     }
@@ -1605,14 +1640,11 @@ impl Reducer {
                 } else if let Some(v) = params.get("value").and_then(|v| v.as_i64()) {
                     v
                 } else {
-                    return (
-                        Some(err(
-                            "invalid_argument",
-                            "volume requires value or delta",
-                            false,
-                        )),
+                    return Some(Some(err(
+                        "invalid_argument",
+                        "volume requires value or delta",
                         false,
-                    );
+                    )));
                 };
                 let vol = self.app.set_volume(new_vol);
                 self.backend.set_volume(vol);
@@ -1715,6 +1747,13 @@ impl Reducer {
                     ok(json!({"sleep_until": null}))
                 }
             },
+            _ => return None,
+        };
+        Some(Some(resp))
+    }
+
+    fn handle_queue(&mut self, method: &str, params: &Value) -> Option<Option<Value>> {
+        let resp = match method {
             "queue.ls" => {
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
                 let items: Vec<Value> = self
@@ -1891,7 +1930,7 @@ impl Reducer {
                         _ => match self.db.create_playlist(name, "local") {
                             Ok(id) => id,
                             Err(e) => {
-                                return (Some(err("runtime_error", &e.to_string(), true)), false)
+                                return Some(Some(err("runtime_error", &e.to_string(), true)))
                             }
                         },
                     };
@@ -1911,6 +1950,13 @@ impl Reducer {
                     Err(e) => err("runtime_error", &e.to_string(), true),
                 }
             }
+            _ => return None,
+        };
+        Some(Some(resp))
+    }
+
+    fn handle_playlist(&mut self, method: &str, params: &Value) -> Option<Option<Value>> {
+        let resp = match method {
             "playlist.ls" => match self.db.list_playlists() {
                 Ok(list) => {
                     let items: Vec<Value> = list.iter().map(|p| json!({
@@ -2080,6 +2126,19 @@ impl Reducer {
                     Err(e) => err("runtime_error", &e.to_string(), true),
                 }
             }
+            _ => return None,
+        };
+        Some(Some(resp))
+    }
+
+    fn handle_discovery(
+        &mut self,
+        method: &str,
+        params: &Value,
+        reply: &Sender<Value>,
+    ) -> Option<Option<Value>> {
+        let reply = reply.clone();
+        let resp = match method {
             "search" => {
                 let query = params
                     .get("query")
@@ -2106,7 +2165,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "browse.playlist" => {
                 let id = params
@@ -2131,7 +2190,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "browse.album" => {
                 let id = params
@@ -2152,7 +2211,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "browse.artist" => {
                 let id = params
@@ -2173,7 +2232,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "browse.moods" => {
                 let cat = params.get("category").and_then(|v| v.as_str());
@@ -2301,7 +2360,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "explore" => {
                 let now = crate::types::now_unix();
@@ -2334,7 +2393,7 @@ impl Reducer {
                     })
                     .ok();
                 self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-                return (None, false);
+                return Some(None);
             }
             "for_you" => {
                 let count = params
@@ -2362,7 +2421,7 @@ impl Reducer {
                 let now = crate::types::now_unix();
                 let ctx = match crate::taste::RankContext::from_db(self.db.conn(), now) {
                     Ok(c) => c,
-                    Err(e) => return (Some(err("db_error", &e.to_string(), false)), false),
+                    Err(e) => return Some(Some(err("db_error", &e.to_string(), false))),
                 };
                 let time_bucket = ctx
                     .time_bucket
@@ -2468,6 +2527,13 @@ impl Reducer {
                     "enqueued": enqueue,
                 }))
             }
+            _ => return None,
+        };
+        Some(Some(resp))
+    }
+
+    fn handle_taste(&mut self, method: &str, params: &Value, actor: &str) -> Option<Option<Value>> {
+        let resp = match method {
             "taste.status" => {
                 let now = crate::types::now_unix();
                 match crate::taste::taste_status(self.db.conn(), now) {
@@ -2499,10 +2565,7 @@ impl Reducer {
                         .or_else(|| self.db.get_track(&format!("yt:{id}")).ok().flatten()),
                 };
                 let Some(track) = track else {
-                    return (
-                        Some(err("not_found", "no track found to rate", false)),
-                        false,
-                    );
+                    return Some(Some(err("not_found", "no track found to rate", false)));
                 };
                 let ratio = completion_ratio(self.current_position(), self.app.current_duration());
                 let ev = crate::taste::TasteEvent {
@@ -2591,14 +2654,11 @@ impl Reducer {
                                         token,
                                         "action mismatch",
                                     );
-                                    return (
-                                        Some(err(
-                                            "invalid_argument",
-                                            "proposal token is not for taste_reset",
-                                            false,
-                                        )),
+                                    return Some(Some(err(
+                                        "invalid_argument",
+                                        "proposal token is not for taste_reset",
                                         false,
-                                    );
+                                    )));
                                 }
                                 match crate::taste::reset_taste(self.db.conn()) {
                                     Ok(()) => {
@@ -2636,6 +2696,18 @@ impl Reducer {
                     }
                 }
             }
+            _ => return None,
+        };
+        Some(Some(resp))
+    }
+
+    fn handle_meta_yt_safety(
+        &mut self,
+        method: &str,
+        params: &Value,
+        actor: &str,
+    ) -> Option<Option<Value>> {
+        let resp = match method {
             "lyrics" => {
                 let seed_in = params.get("id").and_then(|v| v.as_str());
                 let vid = match seed_in {
@@ -2653,12 +2725,9 @@ impl Reducer {
                             crate::ytmusic::sync::read_cached_lyrics(self.db.conn(), &tid)
                         {
                             if cached.synced_lrc.is_some() {
-                                return (
-                                    Some(ok(
-                                        json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
-                                    )),
-                                    false,
-                                );
+                                return Some(Some(ok(
+                                    json!({"video_id": v, "cached": true, "synced_lrc": cached.synced_lrc, "plain_text": cached.plain_text}),
+                                )));
                             }
                         }
                         let mut lyr =
@@ -2922,14 +2991,11 @@ impl Reducer {
                                 )
                             }
                             other => {
-                                return (
-                                    Some(err(
-                                        "invalid_argument",
-                                        &format!("unknown proposal action: {other}"),
-                                        false,
-                                    )),
+                                return Some(Some(err(
+                                    "invalid_argument",
+                                    &format!("unknown proposal action: {other}"),
                                     false,
-                                )
+                                )))
                             }
                         };
                         match res {
@@ -3037,15 +3103,9 @@ impl Reducer {
                     Err(e) => err(e.code(), &e.to_string(), false),
                 }
             }
-            _ => err(
-                "unknown_method",
-                &format!("unknown method: {method}"),
-                false,
-            ),
+            _ => return None,
         };
-        // Touch activity on every handled request.
-        self.last_activity_ms.store(now_millis(), Ordering::Relaxed);
-        (Some(resp), shutdown_after)
+        Some(Some(resp))
     }
 
     fn do_seek_abs(&mut self, target: f64) -> Value {

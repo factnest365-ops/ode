@@ -413,7 +413,7 @@ fn render_sidebar(
     // Primary nav: Home / Explore / Library
     let nav_items = [
         (ActiveTab::NowPlaying, "Home"),
-        (ActiveTab::ForYou, "Explore"),
+        (ActiveTab::Explore, "Explore"),
         (ActiveTab::Library, "Library"),
     ];
     for (tab, label) in nav_items {
@@ -573,8 +573,8 @@ fn render_center_stage(
         ActiveTab::NowPlaying => home::render_home(frame, area, state, theme, hits),
         ActiveTab::Queue => render_queue_list(frame, area, state, theme, true, hits),
         ActiveTab::Lyrics => render_lyrics(frame, area, state, theme, true),
-        ActiveTab::ForYou => render_for_you(frame, area, state, theme, hits),
-        ActiveTab::Browse => render_browse(frame, area, state, theme, hits),
+        ActiveTab::Explore => render_for_you(frame, area, state, theme, hits),
+        ActiveTab::Search => render_browse(frame, area, state, theme, hits),
         ActiveTab::Library => render_library(frame, area, state, theme, hits),
         ActiveTab::Activity => render_activity(frame, area, state, theme),
         ActiveTab::Playlist => render_playlist(frame, area, state, theme, hits),

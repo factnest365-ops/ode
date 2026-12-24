@@ -15,8 +15,8 @@ pub enum ActiveTab {
     NowPlaying,
     Queue,
     Lyrics,
-    ForYou,
-    Browse,
+    Explore,
+    Search,
     Library,
     Activity,
     Playlist,
@@ -27,8 +27,8 @@ impl ActiveTab {
         ActiveTab::NowPlaying,
         ActiveTab::Queue,
         ActiveTab::Lyrics,
-        ActiveTab::ForYou,
-        ActiveTab::Browse,
+        ActiveTab::Explore,
+        ActiveTab::Search,
         ActiveTab::Library,
         ActiveTab::Activity,
         ActiveTab::Playlist,
@@ -39,8 +39,8 @@ impl ActiveTab {
             ActiveTab::NowPlaying => 0,
             ActiveTab::Queue => 1,
             ActiveTab::Lyrics => 2,
-            ActiveTab::ForYou => 3,
-            ActiveTab::Browse => 4,
+            ActiveTab::Explore => 3,
+            ActiveTab::Search => 4,
             ActiveTab::Library => 5,
             ActiveTab::Activity => 6,
             ActiveTab::Playlist => 7,
@@ -52,8 +52,8 @@ impl ActiveTab {
             ActiveTab::NowPlaying => "Home",
             ActiveTab::Queue => "Queue",
             ActiveTab::Lyrics => "Lyrics",
-            ActiveTab::ForYou => "Explore",
-            ActiveTab::Browse => "Search",
+            ActiveTab::Explore => "Explore",
+            ActiveTab::Search => "Search",
             ActiveTab::Library => "Library",
             ActiveTab::Activity => "Activity",
             ActiveTab::Playlist => "Playlist",
@@ -792,11 +792,11 @@ impl UiState {
     /// falling back to the currently playing track's artwork everywhere.
     pub fn active_artwork_url(&self) -> Option<String> {
         let tab_art = match self.tab {
-            ActiveTab::Browse => self
+            ActiveTab::Search => self
                 .browse_results
                 .get(self.browse_cursor)
                 .and_then(|r| r.artwork_url.clone()),
-            ActiveTab::NowPlaying | ActiveTab::ForYou => self
+            ActiveTab::NowPlaying | ActiveTab::Explore => self
                 .for_you_items
                 .get(self.for_you_cursor)
                 .and_then(|r| r.artwork_url.clone()),

@@ -162,7 +162,7 @@ fn hit_map_covers_bento_cards_search_chips_playlists_and_footer() {
         );
     }
 
-    s.tab = ActiveTab::Browse;
+    s.tab = ActiveTab::Search;
     let mut search_hits = HitMap::new();
     term.draw(|f| render_with_hits(f, &s, &theme, &mut search_hits))
         .unwrap();

@@ -158,10 +158,10 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                 {
                     let center = views::center_stage_rect(full_area, &state);
                     views::home::collect_art_slots(center, &state)
-                } else if state.tab == ActiveTab::ForYou {
+                } else if state.tab == ActiveTab::Explore {
                     let center = views::center_stage_rect(full_area, &state);
                     views::collect_for_you_art_slots(center, &state)
-                } else if state.tab == ActiveTab::Browse {
+                } else if state.tab == ActiveTab::Search {
                     let center = views::center_stage_rect(full_area, &state);
                     views::collect_browse_art_slots(center, &state)
                 } else {
@@ -419,7 +419,7 @@ fn handle_mouse(
                             spawn_home_refresh(paths, action_tx);
                         }
                         ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                        ActiveTab::ForYou => {
+                        ActiveTab::Explore => {
                             spawn_explore_refresh(paths, action_tx);
                             if state.for_you_items.is_empty() {
                                 state.for_you_loading = true;
@@ -707,7 +707,7 @@ fn handle_mouse(
                 if state.home_scroll + 1 < state.home_shelves.len() {
                     state.home_scroll += 1;
                 }
-            } else if state.tab == ActiveTab::ForYou
+            } else if state.tab == ActiveTab::Explore
                 || (state.tab == ActiveTab::NowPlaying && !state.session_queue_active)
             {
                 if state.for_you_cursor + 1 < state.for_you_items.len() {
@@ -719,7 +719,7 @@ fn handle_mouse(
                         state.active_playlist_cursor += 1;
                     }
                 }
-            } else if state.tab == ActiveTab::Browse
+            } else if state.tab == ActiveTab::Search
                 && state.browse_cursor + 1 < state.browse_results.len()
             {
                 state.browse_cursor += 1;
@@ -744,13 +744,13 @@ fn handle_mouse(
                 && !state.home_shelves.is_empty()
             {
                 state.home_scroll = state.home_scroll.saturating_sub(1);
-            } else if state.tab == ActiveTab::ForYou
+            } else if state.tab == ActiveTab::Explore
                 || (state.tab == ActiveTab::NowPlaying && !state.session_queue_active)
             {
                 state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Playlist {
                 state.active_playlist_cursor = state.active_playlist_cursor.saturating_sub(1);
-            } else if state.tab == ActiveTab::Browse {
+            } else if state.tab == ActiveTab::Search {
                 state.browse_cursor = state.browse_cursor.saturating_sub(1);
             } else if state.tab == ActiveTab::Library {
                 state.library_cursor = state.library_cursor.saturating_sub(1);
@@ -1003,7 +1003,7 @@ fn handle_key(
             spawn_lyrics_refresh(state, paths, action_tx);
         }
         KeyCode::Char('4') => {
-            state.tab = ActiveTab::ForYou;
+            state.tab = ActiveTab::Explore;
             state.queue_focus = false;
             spawn_explore_refresh(paths, action_tx);
             if state.for_you_items.is_empty() && !state.for_you_loading {
@@ -1029,7 +1029,7 @@ fn handle_key(
         KeyCode::Char('e') | KeyCode::Char('E') => {
             state.eq_open = !state.eq_open;
         }
-        KeyCode::Char('R') if state.tab == ActiveTab::ForYou => {
+        KeyCode::Char('R') if state.tab == ActiveTab::Explore => {
             state.for_you_loading = true;
             spawn_for_you_refresh(paths, action_tx);
             spawn_explore_refresh(paths, action_tx);
@@ -1038,7 +1038,7 @@ fn handle_key(
             spawn_home_refresh(paths, action_tx);
         }
         KeyCode::Char('5') => {
-            state.tab = ActiveTab::Browse;
+            state.tab = ActiveTab::Search;
             state.queue_focus = false;
         }
         KeyCode::Char('6') => {
@@ -1058,7 +1058,7 @@ fn handle_key(
                 state.tab = state.tab.next();
                 match state.tab {
                     ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                    ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                    ActiveTab::Explore if state.for_you_items.is_empty() => {
                         state.for_you_loading = true;
                         spawn_for_you_refresh(paths, action_tx);
                     }
@@ -1073,7 +1073,7 @@ fn handle_key(
             state.tab = state.tab.prev();
             match state.tab {
                 ActiveTab::Lyrics => spawn_lyrics_refresh(state, paths, action_tx),
-                ActiveTab::ForYou if state.for_you_items.is_empty() => {
+                ActiveTab::Explore if state.for_you_items.is_empty() => {
                     state.for_you_loading = true;
                     spawn_for_you_refresh(paths, action_tx);
                 }
@@ -1084,7 +1084,7 @@ fn handle_key(
         }
         KeyCode::Char('/') => {
             state.queue_focus = false;
-            state.tab = ActiveTab::Browse;
+            state.tab = ActiveTab::Search;
             state.browse_editing = true;
         }
         KeyCode::Enter => {
@@ -1111,7 +1111,7 @@ fn handle_key(
                             }
                         }
                     }
-                    ActiveTab::ForYou => {
+                    ActiveTab::Explore => {
                         if let Some(item) = state.for_you_items.get(state.for_you_cursor).cloned() {
                             state.session_queue_active = true;
                             spawn_human_action(
@@ -1123,7 +1123,7 @@ fn handle_key(
                             state.status_message = Some(format!("Loading: {}", item.title));
                         }
                     }
-                    ActiveTab::Browse => {
+                    ActiveTab::Search => {
                         if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
                             if res.kind == "track" || res.kind == "song" || res.kind == "video" {
                                 state.session_queue_active = true;
@@ -1163,7 +1163,7 @@ fn handle_key(
                 }
             }
         }
-        KeyCode::Char('a') if state.tab == ActiveTab::Browse => {
+        KeyCode::Char('a') if state.tab == ActiveTab::Search => {
             if let Some(res) = state.browse_results.get(state.browse_cursor).cloned() {
                 if res.kind == "track" || res.kind == "song" {
                     spawn_human_action(
@@ -1176,7 +1176,7 @@ fn handle_key(
                 }
             }
         }
-        KeyCode::Char('a') if state.tab == ActiveTab::ForYou => {
+        KeyCode::Char('a') if state.tab == ActiveTab::Explore => {
             if let Some(item) = state.for_you_items.get(state.for_you_cursor).cloned() {
                 spawn_human_action(
                     paths,
@@ -1244,12 +1244,12 @@ fn handle_key(
                             }
                         }
                     }
-                    ActiveTab::ForYou => {
+                    ActiveTab::Explore => {
                         if state.for_you_cursor + 1 < state.for_you_items.len() {
                             state.for_you_cursor += 1;
                         }
                     }
-                    ActiveTab::Browse => {
+                    ActiveTab::Search => {
                         if state.browse_cursor + 1 < state.browse_results.len() {
                             state.browse_cursor += 1;
                         }
@@ -1276,10 +1276,10 @@ fn handle_key(
                         state.active_playlist_cursor =
                             state.active_playlist_cursor.saturating_sub(1);
                     }
-                    ActiveTab::ForYou => {
+                    ActiveTab::Explore => {
                         state.for_you_cursor = state.for_you_cursor.saturating_sub(1);
                     }
-                    ActiveTab::Browse => {
+                    ActiveTab::Search => {
                         state.browse_cursor = state.browse_cursor.saturating_sub(1);
                     }
                     ActiveTab::Library => {
@@ -1363,7 +1363,7 @@ fn run_palette_action(
             spawn_human_action(paths, action_tx, "normalize", json!({ "value": next }));
         }
         "browse" => {
-            state.tab = ActiveTab::Browse;
+            state.tab = ActiveTab::Search;
             state.browse_editing = true;
         }
         "view:now_playing" => {
@@ -1371,7 +1371,7 @@ fn run_palette_action(
             state.queue_focus = false;
         }
         "view:for_you" => {
-            state.tab = ActiveTab::ForYou;
+            state.tab = ActiveTab::Explore;
             state.queue_focus = false;
             if state.for_you_items.is_empty() {
                 state.for_you_loading = true;

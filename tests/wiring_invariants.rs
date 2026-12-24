@@ -256,7 +256,7 @@ fn core_capabilities_have_production_callers() {
         (
             "collect_browse_art_slots",
             &["src/ui/views.rs"],
-            "call views::collect_browse_art_slots from src/ui/mod.rs draw loop for ActiveTab::Browse",
+            "call views::collect_browse_art_slots from src/ui/mod.rs draw loop for ActiveTab::Search",
         ),
         (
             "render_wave_bars",
