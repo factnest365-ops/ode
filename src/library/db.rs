@@ -180,16 +180,44 @@ pub struct Playlist {
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+fn run_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if current >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+    // Back up an existing non-empty file database before running migrations.
+    if let Some(path) = db_path {
+        if path.is_file() {
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.len() > 0 {
+                    let bak = path.with_extension("db.bak");
+                    let _ = std::fs::copy(path, &bak);
+                    crate::config::set_private_mode(&bak, 0o600);
+                }
+            }
+        }
+    }
+    if current < 1 {
+        conn.execute_batch(SCHEMA)?;
+        conn.pragma_update(None, "user_version", 1)?;
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
+            crate::config::set_private_mode(parent, 0o700);
         }
         let conn = Connection::open(path)?;
+        crate::config::set_private_mode(path, 0o600);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "cache_size", -2000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
+        run_migrations(&conn, Some(path))?;
         Ok(Db { conn })
     }
 
@@ -198,7 +226,7 @@ impl Db {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "cache_size", -2000)?;
-        conn.execute_batch(SCHEMA)?;
+        run_migrations(&conn, None)?;
         Ok(Db { conn })
     }
 
