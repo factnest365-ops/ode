@@ -80,6 +80,48 @@ fn apply_fields(data: Value, fields: &[String]) -> Value {
     }
 }
 
+fn writeln_stdout_safe(line: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{line}") {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return false;
+        }
+        return false;
+    }
+    if let Err(e) = out.flush() {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_play_params(cmd_args: &[String]) -> Value {
+    let mut replace_queue = true;
+    let mut input: Option<String> = None;
+    for arg in cmd_args {
+        match arg.as_str() {
+            "--queue" | "--append" => replace_queue = false,
+            "--replace" => replace_queue = true,
+            other if input.is_none() => input = Some(other.to_string()),
+            _ => {}
+        }
+    }
+    match input {
+        Some(s) => json!({"input": s, "replace_queue": replace_queue}),
+        None => json!({"replace_queue": replace_queue}),
+    }
+}
+
+fn daemon_start_payload(pid: Value, version: Value, started: bool) -> Value {
+    json!({
+        "running": true,
+        "started": started,
+        "pid": pid,
+        "version": version,
+    })
+}
+
 fn print_result(global: &Global, resp: &Value) -> i32 {
     let is_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if global.json {
@@ -93,8 +135,7 @@ fn print_result(global: &Global, resp: &Value) -> i32 {
         } else {
             resp.clone()
         };
-        println!("{shaped}");
-        std::io::stdout().flush().ok();
+        let _ = writeln_stdout_safe(&shaped.to_string());
     } else if is_ok {
         let data = resp.get("data").cloned().unwrap_or(Value::Null);
         match &data {
@@ -466,10 +507,27 @@ pub fn run(args: &[String]) -> i32 {
     let cmd = rest[0].as_str();
     let cmd_args: Vec<String> = rest[1..].to_vec();
 
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        let _ = writeln_stdout_safe(&format!("ode {}", env!("CARGO_PKG_VERSION")));
+        return EXIT_OK;
+    }
+    if cmd == "-h" || cmd == "--help" {
+        if global.json {
+            let _ = writeln_stdout_safe(&ok_envelope(agent_help()).to_string());
+        } else {
+            print!("{}", human_help());
+        }
+        return EXIT_OK;
+    }
+    if cmd_args.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = writeln_stdout_safe(&format!("ode {cmd} — see `ode help` for full usage"));
+        return EXIT_OK;
+    }
+
     match cmd {
         "help" => {
             if cmd_args.iter().any(|a| a == "--agent") || global.json {
-                println!("{}", ok_envelope(agent_help()));
+                let _ = writeln_stdout_safe(&ok_envelope(agent_help()).to_string());
             } else {
                 print!("{}", human_help());
             }
@@ -490,11 +548,7 @@ pub fn run(args: &[String]) -> i32 {
         "events" => run_events(&global, &paths),
         "status" => run_simple(&global, &paths, "status", json!({})),
         "play" => {
-            let input = cmd_args.first().cloned();
-            let params = match input {
-                Some(s) => json!({"input": s}),
-                None => json!({}),
-            };
+            let params = build_play_params(&cmd_args);
             run_simple(&global, &paths, "play", params)
         }
         "pause" => run_simple(&global, &paths, "pause", json!({})),
@@ -987,17 +1041,21 @@ fn run_events(global: &Global, paths: &Paths) -> i32 {
                     continue;
                 }
                 if global.json {
-                    println!("{trimmed}");
+                    if !writeln_stdout_safe(trimmed) {
+                        return EXIT_OK;
+                    }
                 } else {
-                    match serde_json::from_str::<Value>(trimmed) {
+                    let formatted = match serde_json::from_str::<Value>(trimmed) {
                         Ok(v) => {
                             let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("?");
-                            println!("[{ev}] {}", v.get("data").cloned().unwrap_or(Value::Null));
+                            format!("[{ev}] {}", v.get("data").cloned().unwrap_or(Value::Null))
                         }
-                        Err(_) => println!("{trimmed}"),
+                        Err(_) => trimmed.to_string(),
+                    };
+                    if !writeln_stdout_safe(&formatted) {
+                        return EXIT_OK;
                     }
                 }
-                std::io::stdout().flush().ok();
             }
             Err(_) => return EXIT_OK,
         }
@@ -1056,7 +1114,15 @@ fn run_daemon(global: &Global, paths: &Paths, args: &[String]) -> i32 {
             }
             // Already running?
             if let Ok(resp) = daemon_request(paths, global, "ping", json!({}), false, &[]) {
-                return print_result(global, &resp);
+                let pid = resp.pointer("/data/pid").cloned().unwrap_or(Value::Null);
+                let version = resp
+                    .pointer("/data/version")
+                    .cloned()
+                    .unwrap_or_else(|| json!(env!("CARGO_PKG_VERSION")));
+                return print_result(
+                    global,
+                    &ok_envelope(daemon_start_payload(pid, version, false)),
+                );
             }
             let mut extra: Vec<String> = Vec::new();
             if let Some(sink) = &audio_sink {
@@ -1071,9 +1137,13 @@ fn run_daemon(global: &Global, paths: &Paths, args: &[String]) -> i32 {
                 Ok(stream) => match request_raw(&stream, "ping", json!({}), global.timeout_ms) {
                     Ok(resp) => {
                         let pid = resp.pointer("/data/pid").cloned().unwrap_or(Value::Null);
+                        let version = resp
+                            .pointer("/data/version")
+                            .cloned()
+                            .unwrap_or_else(|| json!(env!("CARGO_PKG_VERSION")));
                         print_result(
                             global,
-                            &ok_envelope(json!({"running": true, "started": true, "pid": pid})),
+                            &ok_envelope(daemon_start_payload(pid, version, true)),
                         )
                     }
                     Err(e) => print_client_error(global, &e),
@@ -1350,5 +1420,31 @@ mod tests {
     fn agent_help_is_json_object() {
         let h = agent_help();
         assert!(h.get("commands").unwrap().as_array().unwrap().len() >= 20);
+    }
+
+    #[test]
+    fn play_params_replace_by_default_and_respect_append() {
+        let p = build_play_params(&["late night jazz".to_string()]);
+        assert_eq!(p["input"], "late night jazz");
+        assert_eq!(p["replace_queue"], true);
+
+        let p2 = build_play_params(&["--append".to_string(), "song".to_string()]);
+        assert_eq!(p2["input"], "song");
+        assert_eq!(p2["replace_queue"], false);
+
+        let p3 = build_play_params(&["--queue".to_string(), "song".to_string()]);
+        assert_eq!(p3["replace_queue"], false);
+    }
+
+    #[test]
+    fn daemon_start_payload_has_consistent_keys() {
+        let started = daemon_start_payload(json!(123), json!("0.1.0"), true);
+        let running = daemon_start_payload(json!(123), json!("0.1.0"), false);
+        for key in ["running", "started", "pid", "version"] {
+            assert!(started.get(key).is_some());
+            assert!(running.get(key).is_some());
+        }
+        assert_eq!(started["started"], true);
+        assert_eq!(running["started"], false);
     }
 }
