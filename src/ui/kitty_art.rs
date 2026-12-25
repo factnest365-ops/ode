@@ -142,18 +142,62 @@ pub fn upgrade_art_url(url: &str) -> String {
 
 /// Ensure a sized PNG (e.g. `256px` for hero art on wide Ghostty/Kitty screens)
 /// exists in the disk cache for `url`.
+const NEG_CACHE_TTL_SECS: u64 = 60;
+const NEG_CACHE_MAX_ENTRIES: usize = 256;
+
+fn neg_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_neg_cached(key: &str) -> bool {
+    let Ok(mut map) = neg_cache().lock() else {
+        return false;
+    };
+    if let Some(ts) = map.get(key) {
+        if ts.elapsed().as_secs() < NEG_CACHE_TTL_SECS {
+            return true;
+        }
+        map.remove(key);
+    }
+    false
+}
+
+fn record_neg_cache(key: String) {
+    let Ok(mut map) = neg_cache().lock() else {
+        return;
+    };
+    if map.len() >= NEG_CACHE_MAX_ENTRIES {
+        map.retain(|_, ts| ts.elapsed().as_secs() < NEG_CACHE_TTL_SECS);
+        if map.len() >= NEG_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(key, std::time::Instant::now());
+}
+
 pub fn ensure_art_png_sized(cache_root: &Path, url: &str, size_px: u16) -> Result<PathBuf, String> {
     let upgraded = upgrade_art_url(url);
     let url = upgraded.as_str();
     let size = size_px.clamp(64, 512);
+    let key = format!("{}_{}", stable_hash(url), size);
     let cache = ArtworkCache::new(cache_root, DEFAULT_ART_CACHE_BYTES);
-    let png_path = cache
-        .dir()
-        .join(format!("{}_{}.png", stable_hash(url), size));
+    let png_path = cache.dir().join(format!("{key}.png"));
     if png_path.is_file() {
         return Ok(png_path);
     }
-    let raw_path = cache.fetch_or_get(url)?;
+    if is_neg_cached(&key) {
+        return Err("artwork conversion recently failed (cached)".to_string());
+    }
+    let raw_path = match cache.fetch_or_get(url) {
+        Ok(p) => p,
+        Err(e) => {
+            record_neg_cache(key);
+            return Err(e);
+        }
+    };
     #[cfg(target_os = "macos")]
     {
         let size_s = size.to_string();
@@ -170,14 +214,28 @@ pub fn ensure_art_png_sized(cache_root: &Path, url: &str, size_px: u16) -> Resul
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("sips failed: {e}"))?;
-        if status.success() && png_path.is_file() {
-            let _ = cache.evict_lru();
-            return Ok(png_path);
+            .status();
+        match status {
+            Ok(s) if s.success() && png_path.is_file() => {
+                let _ = cache.evict_lru();
+                Ok(png_path)
+            }
+            Ok(_) => {
+                record_neg_cache(key);
+                Err("sips conversion did not produce png".to_string())
+            }
+            Err(e) => {
+                record_neg_cache(key);
+                Err(format!("sips failed: {e}"))
+            }
         }
     }
-    Ok(raw_path)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = raw_path;
+        record_neg_cache(key);
+        Err("png artwork conversion requires macOS sips".to_string())
+    }
 }
 
 /// Format a `t=f` (local file path) Kitty Graphics Protocol command.
@@ -298,6 +356,14 @@ mod tests {
         assert!(seq.contains("a=d,d=I,i=42,q=2"));
         assert!(seq.contains("a=T,f=100,t=f,i=42,c=10,r=5,q=2;L3RtcC9hLnBuZw=="));
         assert!(kitty_clear_command(42).contains("a=d,d=I,i=42"));
+    }
+
+    #[test]
+    fn negative_art_cache_records_and_expires_check() {
+        let key = "test_neg_cache_key_unique_1".to_string();
+        assert!(!is_neg_cached(&key));
+        record_neg_cache(key.clone());
+        assert!(is_neg_cached(&key));
     }
 
     #[test]

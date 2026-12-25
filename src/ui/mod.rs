@@ -33,14 +33,47 @@ use rpc::{
 pub use rpc::{build_action_params, ActionMethod, ActionOutcome};
 use serde_json::{json, Value};
 pub use state::{ActiveTab, UiState};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 pub use theme::{ColorMode, Theme, ThemeKind};
 pub use views::{artwork_layout, render, render_with_hits};
 
+fn restore_terminal_state() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
+    let _ = execute!(stdout, crossterm::cursor::Show);
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_state();
+    }
+}
+
+fn install_panic_restore_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal_state();
+            prev(info);
+        }));
+    });
+}
+
 /// Attach the interactive TUI to the running daemon over Unix socket.
 pub fn run_tui(paths: &Paths) -> Result<(), String> {
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        return Err(
+            "ode TUI requires an interactive terminal (TTY). Try `ode help` for CLI commands."
+                .to_string(),
+        );
+    }
+    install_panic_restore_hook();
     let client = SocketClient::new(paths.clone());
     let mut state = UiState::default();
 
@@ -87,6 +120,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     )> = None;
 
     enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
+    let _terminal_guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .map_err(|e| format!("enter alt screen: {e}"))?;
