@@ -109,7 +109,7 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
     let mut art_visible = false;
     let mut hits = hit::HitMap::new();
     let mut fx = fx::StudioFx::new_with_intro();
-    let mut art_pool = art_grid::ArtGridPool::new(24);
+    let mut art_pool = art_grid::ArtGridPool::new(64);
     let mut in_flight_grid_art: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let (grid_art_tx, grid_art_rx) = channel::<String>();
