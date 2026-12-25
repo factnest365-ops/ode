@@ -53,7 +53,7 @@ When `ode` starts playing, the background daemon (`oded`) wakes up automatically
 | `b` | Toggle sidebar |
 | `:` | Command palette |
 | `?` | Help overlay |
-| `Q` | Quit TUI (`oded` keeps playing until idle timeout or `ode stop`) |
+| `Q` | Quit TUI (`oded` keeps playing until `ode stop` stops playback, `ode daemon stop` shuts down `oded`, or idle timeout) |
 
 ## 4. Connect YouTube Music Cookies (Optional)
 
