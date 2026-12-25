@@ -324,8 +324,7 @@ fn youtube_music_workers_use_canonical_source_and_shared_client() {
         .expect("missing src/daemon/server.rs");
 
     assert!(
-        contains_ident(server, "select_for_you_seed")
-            && contains_ident(server, "is_youtube_music"),
+        contains_ident(server, "select_for_you_seed") && contains_ident(server, "is_youtube_music"),
         "REGRESSION: For You seed selection must use the canonical YouTube Music source predicate"
     );
     assert!(
