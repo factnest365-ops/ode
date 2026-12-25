@@ -36,6 +36,9 @@ jobs:
       - name: Run tests
         run: cargo test
 
+      - name: Run release timing test
+        run: cargo test --release --lib -- taste::tests::rerank_500_candidates_under_200ms --exact
+
   build:
     name: Build (${{ matrix.target }})
     needs: verify
