@@ -27,6 +27,7 @@ Goal: never stall playback control, make onboarding painless, and keep the codeb
 - [ ] Guided cookie auth onboarding (`ode auth cookies --from-browser` / `--path`) and clear TUI prompt.
 - [ ] `ode cache status|clear` and `ode doctor` diagnostics.
 - [ ] Config file support (replacing the unused `settings` table).
+- [ ] `ode daemon restart` and live config/cookie/theme reload (mtime check or `daemon reload` RPC, zero extra dependencies).
 - [ ] Audit `ode.log` / `ode.lock` to ensure `0600` permissions on creation.
 
 ## v0.3 — Mass Adoption & Reach (Later)

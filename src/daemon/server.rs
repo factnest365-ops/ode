@@ -3488,7 +3488,7 @@ fn handle_conn(
         .to_string();
     let params = req.get("params").cloned().unwrap_or(Value::Null);
 
-    if method == "events.subscribe" {
+    if method == "events.subscribe" || method == "events" {
         let id = hub.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel::<String>();
         hub.subs

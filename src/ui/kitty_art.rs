@@ -88,8 +88,19 @@ pub fn preferred_transmit_mode() -> TransmitMode {
     match detect_terminal_host() {
         // Embedded/multiplexed terminals (Orca, Herdr) may sandbox t=f paths.
         TerminalHost::Orca | TerminalHost::Herdr => TransmitMode::DirectInline,
-        // Native Ghostty / Kitty read the cached 256px PNG directly with 0 inline copy.
-        TerminalHost::Ghostty | TerminalHost::Kitty => TransmitMode::LocalFile,
+        // Native standalone Ghostty / Kitty read the cached 256px PNG directly.
+        // Embedded libghostty hosts (e.g. Herdr panes) often set TERM_PROGRAM=ghostty
+        // without GHOSTTY_RESOURCES_DIR, so default those to inline t=d.
+        TerminalHost::Ghostty => {
+            if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+                || std::env::var_os("GHOSTTY_BIN_DIR").is_some()
+            {
+                TransmitMode::LocalFile
+            } else {
+                TransmitMode::DirectInline
+            }
+        }
+        TerminalHost::Kitty => TransmitMode::LocalFile,
         TerminalHost::Unsupported => TransmitMode::DirectInline,
     }
 }
