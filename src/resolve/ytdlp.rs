@@ -344,10 +344,10 @@ fn resolve_stream_url_with(
     Err(last_err.unwrap_or_else(|| ResolveError::Failed("yt-dlp failed".to_string())))
 }
 
-/// Probe duration (seconds) with ffprobe when present; `None` if unavailable.
+/// Probe duration (seconds) with ffprobe when present; `None` if unavailable or timed out.
 pub fn probe_duration_secs(source: &str) -> Option<i64> {
     let ffprobe = binary_in_path("ffprobe")?;
-    let child = Command::new(&ffprobe)
+    let mut child = Command::new(&ffprobe)
         .args([
             "-v",
             "error",
@@ -361,13 +361,37 @@ pub fn probe_duration_secs(source: &str) -> Option<i64> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !child.status.success() {
-        return None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                return stdout.trim().parse::<f64>().ok().map(|d| d.round() as i64);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let text = String::from_utf8_lossy(&child.stdout);
-    text.trim().parse::<f64>().ok().map(|d| d.round() as i64)
 }
 
 #[cfg(test)]
