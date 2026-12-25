@@ -203,6 +203,108 @@ enum StreamCmd {
     Stop(std::sync::mpsc::Sender<()>),
 }
 
+struct OutputAdapter {
+    src_rate: u32,
+    dst_rate: u32,
+    dst_channels: usize,
+    in_buf: Vec<f32>,
+    available_frames: usize,
+    phase: f64,
+}
+
+impl OutputAdapter {
+    fn new(dst_rate: u32, dst_channels: usize) -> Self {
+        let safe_rate = dst_rate.max(1);
+        let safe_ch = dst_channels.max(1);
+        OutputAdapter {
+            src_rate: crate::player::decoder::SAMPLE_RATE as u32,
+            dst_rate: safe_rate,
+            dst_channels: safe_ch,
+            in_buf: vec![0.0; 16_384 * CHANNELS],
+            available_frames: 0,
+            phase: 0.0,
+        }
+    }
+
+    fn is_passthrough(&self) -> bool {
+        self.dst_rate == self.src_rate && self.dst_channels == CHANNELS
+    }
+
+    /// Fill `data` (interleaved `dst_channels` @ `dst_rate`) by pulling 48 kHz
+    /// stereo frames from `pull_stereo`. Returns number of valid samples written.
+    fn fill<F>(&mut self, data: &mut [f32], mut pull_stereo: F) -> usize
+    where
+        F: FnMut(&mut [f32]) -> usize,
+    {
+        if self.is_passthrough() {
+            let frames = pull_stereo(data);
+            return frames * CHANNELS;
+        }
+        let dst_frames = data.len() / self.dst_channels;
+        if dst_frames == 0 {
+            return 0;
+        }
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let max_src_needed = ((dst_frames as f64) * step).ceil() as usize + 2;
+        let needed_samples = max_src_needed * CHANNELS;
+        if self.in_buf.len() < needed_samples {
+            self.in_buf.resize(needed_samples, 0.0);
+        }
+        let mut written_frames = 0usize;
+        for out_frame in 0..dst_frames {
+            let idx = self.phase.floor() as usize;
+            let needed = idx + 2;
+            if needed > self.available_frames {
+                // Shift remaining unread frames to front of buffer.
+                let consumed = idx.min(self.available_frames);
+                let rem = self.available_frames - consumed;
+                if consumed > 0 {
+                    self.in_buf
+                        .copy_within(consumed * CHANNELS..self.available_frames * CHANNELS, 0);
+                    self.available_frames = rem;
+                    self.phase -= consumed as f64;
+                }
+                let free_samples = self.in_buf.len() - self.available_frames * CHANNELS;
+                if free_samples >= CHANNELS {
+                    let start = self.available_frames * CHANNELS;
+                    let pulled = pull_stereo(&mut self.in_buf[start..start + free_samples]);
+                    self.available_frames += pulled;
+                }
+            }
+            let idx = self.phase.floor() as usize;
+            if idx >= self.available_frames {
+                break;
+            }
+            let frac = (self.phase - idx as f64) as f32;
+            let l0 = self.in_buf[idx * CHANNELS];
+            let r0 = self.in_buf[idx * CHANNELS + 1];
+            let (l1, r1) = if idx + 1 < self.available_frames {
+                (
+                    self.in_buf[(idx + 1) * CHANNELS],
+                    self.in_buf[(idx + 1) * CHANNELS + 1],
+                )
+            } else {
+                (l0, r0)
+            };
+            let l = l0 + (l1 - l0) * frac;
+            let r = r0 + (r1 - r0) * frac;
+            let base = out_frame * self.dst_channels;
+            if self.dst_channels == 1 {
+                data[base] = 0.5 * (l + r);
+            } else {
+                data[base] = l;
+                data[base + 1] = r;
+                for ch in 2..self.dst_channels {
+                    data[base + ch] = 0.0;
+                }
+            }
+            self.phase += step;
+            written_frames += 1;
+        }
+        written_frames * self.dst_channels
+    }
+}
+
 struct StreamOwner {
     tx: std::sync::mpsc::Sender<StreamCmd>,
     active: bool,
@@ -250,6 +352,9 @@ impl StreamOwner {
                                 };
                                 let s_arc = shared.clone();
                                 let env = envelope.clone();
+                                let dst_rate = config.sample_rate.0;
+                                let dst_channels = config.channels as usize;
+                                let mut adapter = OutputAdapter::new(dst_rate, dst_channels);
                                 let st = device
                                     .build_output_stream(
                                         &config,
@@ -259,8 +364,7 @@ impl StreamOwner {
                                             }
                                             let mut s = s_arc.lock().unwrap();
                                             let vol = s.volume_percent.load(Ordering::Relaxed) as f32 / 100.0;
-                                            let n = s.pull(data);
-                                            let total = n * CHANNELS;
+                                            let total = adapter.fill(data, |buf| s.pull(buf));
                                             // Volume applied per-sample in the callback: 0 ms latency.
                                             for sample in data[..total].iter_mut() {
                                                 *sample *= vol;
@@ -268,15 +372,16 @@ impl StreamOwner {
                                             if total == 0 {
                                                 env.clear();
                                             } else {
+                                                let ch = dst_channels.max(1);
                                                 let mut pcm = [0_i16; 1024];
-                                                let chunk_len = total.min(pcm.len()) / CHANNELS * CHANNELS;
+                                                let chunk_len = total.min(pcm.len()) / ch * ch;
                                                 if chunk_len > 0 {
                                                     for (dst, &src) in
                                                         pcm[..chunk_len].iter_mut().zip(&data[..chunk_len])
                                                     {
                                                         *dst = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
                                                     }
-                                                    env.push_pcm_i16(&pcm[..chunk_len], CHANNELS);
+                                                    env.push_pcm_i16(&pcm[..chunk_len], ch);
                                                 }
                                             }
                                         },
@@ -493,5 +598,70 @@ impl AudioBackend for FfmpegCpalBackend {
     }
     fn envelope(&self) -> AudioEnvelope {
         self.core.envelope.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_passthrough_48k_stereo() {
+        let mut a = OutputAdapter::new(48_000, 2);
+        assert!(a.is_passthrough());
+        let mut out = vec![0.0; 8];
+        let written = a.fill(&mut out, |buf| {
+            let src = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4];
+            buf[..src.len()].copy_from_slice(&src);
+            4
+        });
+        assert_eq!(written, 8);
+        assert_eq!(out, vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4]);
+    }
+
+    #[test]
+    fn adapter_downmixes_and_resamples_16k_mono_hfp() {
+        let mut a = OutputAdapter::new(16_000, 1);
+        assert!(!a.is_passthrough());
+        let mut cursor = 0usize;
+        let mut out = vec![0.0; 4]; // 4 mono frames @ 16kHz consumes 12 stereo frames @ 48kHz
+        let written = a.fill(&mut out, |buf| {
+            let frames = (buf.len() / 2).min(20 - cursor);
+            for i in 0..frames {
+                let v = (cursor + i) as f32;
+                buf[i * 2] = v;
+                buf[i * 2 + 1] = v + 2.0; // mono average = v + 1.0
+            }
+            cursor += frames;
+            frames
+        });
+        assert_eq!(written, 4);
+        assert!((out[0] - 1.0).abs() < 1e-4);
+        assert!((out[1] - 4.0).abs() < 1e-4);
+        assert!((out[2] - 7.0).abs() < 1e-4);
+        assert!((out[3] - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn adapter_resamples_44100_stereo_without_overrun() {
+        let mut a = OutputAdapter::new(44_100, 2);
+        let mut sent = false;
+        let mut out = vec![0.0; 200]; // 100 stereo frames @ 44.1kHz
+        let written = a.fill(&mut out, |buf| {
+            if sent {
+                return 0;
+            }
+            sent = true;
+            let frames = 200.min(buf.len() / 2);
+            for i in 0..frames {
+                let t = i as f32 * 0.05;
+                buf[i * 2] = t.sin();
+                buf[i * 2 + 1] = -t.sin();
+            }
+            frames
+        });
+        assert_eq!(written, 200);
+        // L and R remain opposite phase after resampling.
+        assert!((out[20] + out[21]).abs() < 1e-4);
     }
 }
