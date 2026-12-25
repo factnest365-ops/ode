@@ -317,6 +317,41 @@ fn home_and_explore_rpc_wired_in_ui_and_daemon() {
 }
 
 #[test]
+fn youtube_music_workers_use_canonical_source_and_shared_client() {
+    let files = load_prod_src();
+    let server = files
+        .get("src/daemon/server.rs")
+        .expect("missing src/daemon/server.rs");
+
+    assert!(
+        contains_ident(server, "select_for_you_seed") && contains_ident(server, "is_youtube_music"),
+        "REGRESSION: For You seed selection must use the canonical YouTube Music source predicate"
+    );
+    assert!(
+        !server.contains("source == \"yt\""),
+        "REGRESSION: For You must not filter canonical tracks using the legacy `yt` source name"
+    );
+    assert!(
+        server.contains("let yt = self.yt.clone();"),
+        "REGRESSION: background For You fetch must clone the daemon's shared InnerTube client"
+    );
+    assert!(
+        !server.contains("InnerTubeClient::new(None)")
+            && !server.contains("InnerTubeClient::with_agent(None"),
+        "REGRESSION: background YouTube Music workers must not create unauthenticated clients"
+    );
+    for (alias, canonical) in [
+        ("\"queue_shuffle\" => \"queue.shuffle\"", "queue.shuffle"),
+        ("\"queue_clear\" => \"queue.clear\"", "queue.clear"),
+    ] {
+        assert!(
+            server.contains(alias),
+            "REGRESSION: UI queue alias must normalize to {canonical}"
+        );
+    }
+}
+
+#[test]
 fn audit_regression_gates_stay_wired() {
     let files = load_prod_src();
     let ui_rpc = files.get("src/ui/rpc.rs").expect("missing src/ui/rpc.rs");

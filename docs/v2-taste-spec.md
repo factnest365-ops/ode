@@ -22,7 +22,7 @@ Constraints: zero LLM, zero external server, zero extra sidecar, `< 2 MB` RAM in
 - `InnerTubeClient::mood(&self, vibe: &str, seed: Option<&str>, count: usize) -> Result<(String, Vec<Track>), YtError>`
 - `InnerTubeClient::search_songs(&self, query: &str, limit: usize) -> Result<Vec<Track>, YtError>`
 
-Note: `db.rs` unit test `schema_has_no_taste_tables_and_persists_queue` asserts v1 has no `taste_profiles` table. In v2 Phase 1, replace or gate that test behind v2 migration versioning (`settings` key `schema_version = "2"`).
+The current implementation creates `taste_events`, `taste_affinities`, and `taste_sessions` in the existing schema. There is no `taste_profiles` table; `src/library/db.rs` verifies the v2 tables are present and that the obsolete profile table is absent.
 
 ---
 

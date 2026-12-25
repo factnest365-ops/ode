@@ -467,6 +467,26 @@ impl Reducer {
             .collect()
     }
 
+    /// Pick a YouTube Music seed for background recommendation expansion.
+    ///
+    /// `Track::yt` and all InnerTube parsers use `youtube_music` as the source
+    /// value. Keep this predicate centralized so legacy short-source-name
+    /// checks cannot silently disable the refresh path again.
+    fn select_for_you_seed(
+        current: Option<&Track>,
+        candidates: &[crate::taste::Candidate],
+    ) -> Option<String> {
+        current
+            .filter(|track| track.is_youtube_music())
+            .map(|track| track.source_id.clone())
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.track.is_youtube_music())
+                    .map(|candidate| candidate.track.source_id.clone())
+            })
+    }
+
     fn start_history(&mut self) {
         if let Some(item) = self.app.current_item().cloned_track() {
             if let Ok(hid) = self.db.history_start(&item.id, "agent") {
@@ -1200,12 +1220,13 @@ impl Reducer {
         let vid = track.source_id.clone();
         self.enrich_in_flight.push(vid.clone());
         let tx = self.req_tx.clone();
-        let shared_agent = self.yt.shared_agent();
+        // Metadata enrichment is also a YouTube Music read: keep the daemon's
+        // cookie auth, limiter, circuit breaker, and URL cache in the worker.
+        let yt = self.yt.clone();
         std::thread::Builder::new()
             .name("ode-enrich".to_string())
             .spawn(move || {
-                let client = crate::ytmusic::InnerTubeClient::with_agent(None, shared_agent);
-                if let Ok(enriched) = client.fetch_track_metadata(&vid) {
+                if let Ok(enriched) = yt.fetch_track_metadata(&vid) {
                     crate::ytmusic::release_unused_heap();
                     let _ = tx.send(Msg::EnrichedTrack(enriched));
                 } else {
@@ -2514,18 +2535,10 @@ impl Reducer {
                     explore
                 };
 
-                let seed = self
-                    .app
-                    .current_item()
-                    .cloned_track()
-                    .filter(|t| t.source == "yt")
-                    .map(|t| t.source_id)
-                    .or_else(|| {
-                        candidates
-                            .iter()
-                            .find(|c| c.track.source == "yt")
-                            .map(|c| c.track.source_id.clone())
-                    });
+                let seed = Self::select_for_you_seed(
+                    self.app.current_item().map(|item| &item.track),
+                    &candidates,
+                );
 
                 // Never block the reducer thread on YT Music HTTP calls during `for_you`.
                 // Refresh from YT Music when local pool is short, mood pivoted, or cache is >5 min old.
@@ -2539,23 +2552,26 @@ impl Reducer {
                         let mood_bg = mood.clone();
                         let tx = self.req_tx.clone();
                         let rl = self.np_tx.rl.clone();
+                        // Reuse the daemon client so cookie auth, the shared
+                        // rate limiter, circuit breaker, and in-memory URL
+                        // cache apply to background recommendation fetches too.
+                        let yt = self.yt.clone();
                         std::thread::Builder::new()
                             .name("ode-for-you-fetch".to_string())
                             .spawn(move || {
-                                let client = crate::ytmusic::InnerTubeClient::new(None);
                                 let mut fetched = Vec::new();
                                 if let Some(vibe) = mood_bg.as_deref() {
                                     if let Ok((_, tracks)) =
-                                        client.mood(vibe, Some(&seed_id), extra_target)
+                                        yt.mood(vibe, Some(&seed_id), extra_target)
                                     {
                                         fetched.extend(tracks);
                                     }
                                 }
-                                if let Ok(tracks) = client.radio(&seed_id, extra_target) {
+                                if let Ok(tracks) = yt.radio(&seed_id, extra_target) {
                                     fetched.extend(tracks);
                                 }
                                 if fetched.len() < extra_target {
-                                    if let Ok(tracks) = client.related(&seed_id, extra_target) {
+                                    if let Ok(tracks) = yt.related(&seed_id, extra_target) {
                                         fetched.extend(tracks);
                                     }
                                 }
@@ -3934,6 +3950,42 @@ mod tests {
         assert_eq!(local.source, "local");
         assert!(track_from_input("some random query words").is_err());
         assert!(track_from_input("https://music.youtube.com/playlist?list=PLxxxx").is_err());
+    }
+
+    #[test]
+    fn for_you_seed_uses_canonical_youtube_music_source() {
+        let current = Track::yt("current_seed");
+        assert_eq!(current.source, crate::types::YOUTUBE_MUSIC_SOURCE);
+        assert!(current.is_youtube_music());
+        assert_eq!(
+            Reducer::select_for_you_seed(Some(&current), &[]),
+            Some("current_seed".to_string())
+        );
+
+        let candidate = crate::taste::Candidate {
+            track: Track::yt("candidate_seed"),
+            mood_tag: None,
+            seed_origin: Some("local".to_string()),
+        };
+        let local_current = Track::local("/tmp/ode-local-seed.flac", None);
+        assert_eq!(
+            Reducer::select_for_you_seed(Some(&local_current), std::slice::from_ref(&candidate)),
+            Some("candidate_seed".to_string())
+        );
+
+        let mut legacy_current = Track::yt("legacy_current");
+        legacy_current.source = "yt".to_string();
+        let mut legacy_candidate = Track::yt("legacy_candidate");
+        legacy_candidate.source = "yt".to_string();
+        let legacy = crate::taste::Candidate {
+            track: legacy_candidate,
+            mood_tag: None,
+            seed_origin: Some("local".to_string()),
+        };
+        assert_eq!(
+            Reducer::select_for_you_seed(Some(&legacy_current), std::slice::from_ref(&legacy)),
+            None
+        );
     }
 
     #[test]

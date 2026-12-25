@@ -1,5 +1,8 @@
 //! SQLite persistence (rusqlite bundled, WAL, capped page cache).
-//! Schema is exactly the v1 §7 set - no `taste_*` tables exist in v1.
+//! The current schema includes the v2 local taste tables alongside the v1
+//! playback, library, sync, safety, and audit tables. There is intentionally
+//! no `taste_profiles` table: taste state is represented by events,
+//! affinities, and sessions.
 
 use crate::app::AppState;
 use crate::types::{now_unix, PlayState, QueueItem, Track};
@@ -673,14 +676,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_has_no_taste_tables_and_persists_queue() {
+    fn schema_has_v2_taste_tables_and_persists_queue() {
         let db = Db::open_in_memory().unwrap();
-        // No taste tables: a query against one must fail.
-        let res: Result<i64> = db
+        for table in ["taste_events", "taste_affinities", "taste_sessions"] {
+            let count: i64 = db
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "fresh {table} table should be empty");
+        }
+        // `taste_profiles` was never part of the v2 schema.
+        let profiles: Result<i64> = db
             .conn
             .query_row("SELECT COUNT(*) FROM taste_profiles", [], |r| r.get(0))
             .map_err(|e| Box::new(e) as _);
-        assert!(res.is_err());
+        assert!(profiles.is_err());
 
         let mut s = AppState::default();
         let item = s.add_item(Track::yt("dQw4w9WgXcQ"), "agent", false);

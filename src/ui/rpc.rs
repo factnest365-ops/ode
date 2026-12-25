@@ -5,6 +5,7 @@
 //! and `browse.artist`) is handled exhaustively instead of falling into `_ => {}`.
 
 use crate::config::Paths;
+use crate::types::YOUTUBE_MUSIC_SOURCE;
 use crate::ui::client::SocketClient;
 use crate::ui::state::{self, ActiveTab, UiState};
 use serde_json::{json, Value};
@@ -212,15 +213,22 @@ pub fn refresh_proposals(state: &mut UiState, client: &SocketClient) {
 /// Apply one completed background RPC response into `UiState`.
 /// Returns `true` if the UI should refresh the sidebar playlist list.
 pub fn apply_action_outcome(state: &mut UiState, outcome: ActionOutcome) -> bool {
+    let is_for_you = outcome.method == "for_you";
     let resp = match outcome.resp {
         Ok(v) => v,
         Err(e) => {
+            if is_for_you {
+                state.for_you_loading = false;
+            }
             state.status_message = Some(format!("ERR ({}): {e}", outcome.method));
             return false;
         }
     };
 
     if resp.get("ok").and_then(Value::as_bool) == Some(false) {
+        if is_for_you {
+            state.for_you_loading = false;
+        }
         let code = resp
             .pointer("/error/code")
             .and_then(Value::as_str)
@@ -237,6 +245,11 @@ pub fn apply_action_outcome(state: &mut UiState, outcome: ActionOutcome) -> bool
         return false;
     }
 
+    if is_for_you {
+        // Clear the spinner even for a malformed success envelope so one bad
+        // response cannot strand the Explore view in its loading state.
+        state.for_you_loading = false;
+    }
     let Some(d) = resp.get("data") else {
         return false;
     };
@@ -300,7 +313,7 @@ pub fn apply_action_outcome(state: &mut UiState, outcome: ActionOutcome) -> bool
                         let src = tr
                             .get("source")
                             .and_then(Value::as_str)
-                            .unwrap_or("yt")
+                            .unwrap_or(YOUTUBE_MUSIC_SOURCE)
                             .to_string();
                         let input = if src == "local" {
                             tr.get("source_url")?.as_str()?.to_string()
