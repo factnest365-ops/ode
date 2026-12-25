@@ -246,7 +246,7 @@ fn render_track_meta_and_actions(
         }
         None => (
             "Nothing playing".to_string(),
-            String::new(),
+            "Press / to search for music".to_string(),
             String::new(),
             "--:--".to_string(),
         ),
