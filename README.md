@@ -79,9 +79,12 @@ ode help --agent                       # full machine-readable discovery
 Ode caches downloaded audio locally (default cap **256 MB**, configurable via `ODE_AUDIO_CACHE_MAX_MB` or disabled via `ODE_AUDIO_CACHE=0`) and album artwork (**50 MB**) inside `ODE_CACHE_DIR`. No telemetry or listening history leaves your machine.
 
 ## Docs
+- Getting started: [docs/getting-started.md](docs/getting-started.md)
+- Glossary & shared language: [GLOSSARY.md](GLOSSARY.md)
 - Vision: [VISION.md](VISION.md)
 - Roadmap: [ROADMAP.md](ROADMAP.md)
 - Architecture: [docs/architecture.md](docs/architecture.md)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Canonical v1 spec: [docs/v1-spec.md](docs/v1-spec.md)
 - Ode For You v2 spec: [docs/v2-taste-spec.md](docs/v2-taste-spec.md)
 - Operating contract: [AGENTS.md](AGENTS.md)
