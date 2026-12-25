@@ -64,7 +64,7 @@ impl EnvelopeMeter {
         self.inner.rms_bits.store(rms.to_bits(), Ordering::Relaxed);
         self.inner.active.store(active, Ordering::Relaxed);
 
-        for band_idx in 0..ENVELOPE_BANDS {
+        for (band_idx, band_slot) in self.inner.band_bits.iter().enumerate() {
             let start_frame = band_idx * frames / ENVELOPE_BANDS;
             let raw_end = (band_idx + 1) * frames / ENVELOPE_BANDS;
             let end_frame = raw_end.max(start_frame + 1).min(frames);
@@ -78,9 +78,9 @@ impl EnvelopeMeter {
             }
 
             let raw_band = (abs_sum / slice.len() as f64).clamp(0.0, 1.0) as f32;
-            let prev_band = f32::from_bits(self.inner.band_bits[band_idx].load(Ordering::Relaxed));
+            let prev_band = f32::from_bits(band_slot.load(Ordering::Relaxed));
             let smoothed = smooth(prev_band, raw_band);
-            self.inner.band_bits[band_idx].store(smoothed.to_bits(), Ordering::Relaxed);
+            band_slot.store(smoothed.to_bits(), Ordering::Relaxed);
         }
     }
 
