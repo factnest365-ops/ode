@@ -51,9 +51,32 @@ ode help --agent                       # full machine-readable discovery
 | `M` | Toggle compact mini-player |
 | `F` | Toggle fullscreen hero + synced lyrics |
 | `q` | Toggle Queue rail / drawer |
+| `Q` | Quit TUI |
 | `b` | Toggle sidebar |
 | `:` | Command palette |
 | `?` | Help overlay |
+
+## Environment Variables
+| Variable | Purpose |
+| --- | --- |
+| `ODE_STATE_DIR` | Override state directory (`ode.db`, `ode.log`, `oded.sock`) |
+| `ODE_CACHE_DIR` | Override cache directory (audio & artwork caches) |
+| `ODE_CONFIG_DIR` | Override config directory |
+| `ODE_IDLE_TIMEOUT_SECS` | Daemon idle auto-exit timeout in seconds |
+| `ODE_AUDIO_SINK` | Audio backend sink override (e.g., `null` for headless tests) |
+| `ODE_AUDIO_CACHE` | Enable/disable local audio LRU cache (`0`/`false` disables) |
+| `ODE_AUDIO_CACHE_MAX_MB` | Audio cache cap in MB (default: `256`) |
+| `ODE_NO_NATIVE_OPUS` | Force `ffmpeg` fallback instead of native WebM/Opus |
+| `ODE_NULL_FAST` | Speed up null sink during tests |
+| `ODE_AUTOPLAY` | Override end-of-queue autoplay behavior |
+| `ODE_YT_COOKIES` | Path to YouTube Music `cookies.txt` |
+| `ODE_HTTP_PORT` | Enable opt-in localhost HTTP API on the given port |
+| `ODE_NO_MEDIA_KEYS` | Disable macOS media key integration |
+| `ODE_WORDMARK` | Toggle TUI wordmark style |
+| `ODE_ART_TRANSMIT` | Override Kitty/Ghostty artwork transmission mode |
+
+## Local Cache & Privacy
+Ode caches downloaded audio locally (default cap **256 MB**, configurable via `ODE_AUDIO_CACHE_MAX_MB` or disabled via `ODE_AUDIO_CACHE=0`) and album artwork (**50 MB**) inside `ODE_CACHE_DIR`. No telemetry or listening history leaves your machine.
 
 ## Docs
 - Architecture: [docs/architecture.md](docs/architecture.md)

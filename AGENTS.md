@@ -38,7 +38,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
 
 ## Mandatory Boundaries
 - Stay strictly inside your assigned worktree and path lease.
-- Never touch `/Users/bhavy/firstmate/state/`, `data/`, or `config/`.
+- Never touch your host orchestrator's `state/`, `data/`, or `config/` directories.
 - Never weaken test assertions, clippy rules, or RSS gates to fake green.
 - Verification commands before claiming done (once Cargo.toml exists):
   - `cargo fmt --check`
