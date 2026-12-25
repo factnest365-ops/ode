@@ -39,3 +39,6 @@ jobs:
         run: |
           cargo build --locked --release
           ls -lh target/release/ode
+
+      - name: Run release timing test
+        run: cargo test --locked --release --lib -- taste::tests::rerank_500_candidates_under_200ms --exact
