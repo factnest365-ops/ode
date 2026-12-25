@@ -245,6 +245,25 @@ fn footer_renders_live_wave_bars_playing_and_frozen_paused() {
 }
 
 #[test]
+fn daemon_shaped_progress_event_updates_waveform_bands() {
+    let mut s = UiState::default();
+    assert!(!s.audio_active);
+    assert!(s.audio_bands.iter().all(|&b| b == 0.0));
+    let payload = serde_json::json!({
+        "position_secs": 12.4,
+        "duration_secs": 180.0,
+        "state": "playing",
+        "current_item_id": 7,
+        "audio_bands": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 0.5, 0.2],
+        "audio_active": true,
+    });
+    s.apply_event("progress", &payload);
+    assert!(s.audio_active);
+    assert!((s.audio_bands[5] - 0.6).abs() < 1e-5);
+    assert!((s.audio_bands[9] - 1.0).abs() < 1e-5);
+}
+
+#[test]
 fn fullscreen_mode_renders_hero_and_synced_lyrics_with_toggle() {
     use ode::ui::state::parse_lrc;
 

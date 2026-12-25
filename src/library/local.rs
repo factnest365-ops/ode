@@ -30,14 +30,29 @@ pub fn scan_path(path: &Path, max_files: usize) -> Vec<Track> {
     files.into_iter().map(|p| read_track_metadata(&p)).collect()
 }
 
+const MAX_SCAN_DEPTH: usize = 32;
+
 fn collect_files(path: &Path, max_files: usize, out: &mut Vec<PathBuf>) {
-    if out.len() >= max_files {
+    collect_files_depth(path, max_files, 0, out);
+}
+
+fn collect_files_depth(path: &Path, max_files: usize, depth: usize, out: &mut Vec<PathBuf>) {
+    if out.len() >= max_files || depth > MAX_SCAN_DEPTH {
         return;
     }
-    if path.is_file() {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_file() {
         if is_supported_audio(path) {
             out.push(path.to_path_buf());
         }
+        return;
+    }
+    if !meta.is_dir() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -56,9 +71,15 @@ fn collect_files(path: &Path, max_files: usize, out: &mut Vec<PathBuf>) {
         if hidden {
             continue;
         }
-        if p.is_dir() {
-            collect_files(&p, max_files, out);
-        } else if is_supported_audio(&p) {
+        let Ok(entry_meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if entry_meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry_meta.is_dir() {
+            collect_files_depth(&p, max_files, depth + 1, out);
+        } else if entry_meta.is_file() && is_supported_audio(&p) {
             out.push(p);
         }
     }

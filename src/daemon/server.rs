@@ -262,7 +262,6 @@ struct Reducer {
     load_gen: u64,
     autoplay_gen: Arc<AtomicU64>,
     last_progress: Instant,
-    proposal_counter: u64,
     yt: Arc<crate::ytmusic::InnerTubeClient>,
     active_radio_seed: Option<String>,
     active_mood: Option<String>,
@@ -1152,6 +1151,7 @@ impl Reducer {
                 && self.last_progress.elapsed() >= Duration::from_millis(400)
             {
                 self.last_progress = Instant::now();
+                let env = self.backend.envelope();
                 self.emit(
                     "progress",
                     json!({
@@ -1159,6 +1159,8 @@ impl Reducer {
                         "duration_secs": self.app.current_duration(),
                         "state": self.app.state.as_str(),
                         "current_item_id": self.app.current_item_id,
+                        "audio_bands": env.bands,
+                        "audio_active": env.active,
                     }),
                 );
             }
@@ -2079,43 +2081,119 @@ impl Reducer {
                     .get("playlist")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let confirm_val = params.get("confirm");
-                let confirm_bool = confirm_val.and_then(|v| v.as_bool()).unwrap_or(false);
-                let confirm_token = confirm_val.and_then(|v| v.as_str());
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("agent");
+                let confirm_token = params
+                    .get("confirm")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 match self.db.find_playlist(sel) {
                     Ok(Some(p)) => {
-                        let confirmed = confirm_bool
-                            || confirm_token.map(|t| {
-                                matches!(self.db.proposal_status(t), Ok(Some(s)) if s == "pending")
-                            }).unwrap_or(false);
-                        if p.item_count > 0 && !confirmed {
-                            self.proposal_counter += 1;
-                            let token = format!("conf_{}_{}", now_unix(), self.proposal_counter);
-                            let target = json!({"playlist_id": p.id, "name": p.name}).to_string();
-                            let _ = self.db.proposal_insert(
-                                &token,
-                                "playlist_delete",
-                                &target,
-                                "deleting a non-empty playlist requires confirmation",
-                            );
-                            self.audit("playlist_delete_proposed", &format!("{sel} token={token}"));
-                            self.emit("proposal_created", json!({"token": token, "action": "playlist_delete", "playlist_id": p.id}));
-                            err(
-                                "confirmation_required",
-                                &format!("confirmation required for deleting non-empty playlist '{sel}'; retry with --confirm {token}"),
-                                false,
-                            )
-                        } else {
-                            if let Some(t) = confirm_token {
-                                let _ = self.db.proposal_set_status(t, "applied");
+                        if p.item_count > 0 {
+                            let target_json =
+                                json!({"playlist_id": p.id, "name": p.name}).to_string();
+                            match confirm_token {
+                                None => {
+                                    match crate::safety::SafetyGate::create_proposal(
+                                        self.db.conn(),
+                                        "playlist_delete",
+                                        &target_json,
+                                        "deleting a non-empty playlist requires confirmation",
+                                        crate::safety::DEFAULT_PROPOSAL_TTL_SECS,
+                                    ) {
+                                        Ok(prop) => {
+                                            self.audit(
+                                                "playlist_delete_proposed",
+                                                &format!("{sel} token={}", prop.token),
+                                            );
+                                            self.emit(
+                                                "proposal_created",
+                                                json!({
+                                                    "token": prop.token,
+                                                    "action": "playlist_delete",
+                                                    "playlist_id": p.id
+                                                }),
+                                            );
+                                            crate::safety::SafetyGate::confirmation_required_error(
+                                                "playlist_delete",
+                                                &prop.token,
+                                            )
+                                        }
+                                        Err(e) => err(e.code(), &e.to_string(), false),
+                                    }
+                                }
+                                Some(token) => {
+                                    match crate::safety::SafetyGate::claim_for_apply(
+                                        self.db.conn(),
+                                        token,
+                                    ) {
+                                        Ok(prop) => {
+                                            let target_pid =
+                                                serde_json::from_str::<Value>(&prop.target_json)
+                                                    .ok()
+                                                    .and_then(|v| {
+                                                        v.get("playlist_id").and_then(Value::as_i64)
+                                                    });
+                                            if prop.action != "playlist_delete"
+                                                || target_pid != Some(p.id)
+                                            {
+                                                let _ = crate::safety::SafetyGate::mark_applied(
+                                                    self.db.conn(),
+                                                    token,
+                                                    "target or action mismatch",
+                                                );
+                                                return Some(Some(err(
+                                                    "invalid_argument",
+                                                    "confirmation token does not match this playlist deletion",
+                                                    false,
+                                                )));
+                                            }
+                                            match self.db.playlist_delete(p.id) {
+                                                Ok(()) => {
+                                                    let _ = crate::safety::SafetyGate::mark_applied(
+                                                        self.db.conn(),
+                                                        token,
+                                                        &target_json,
+                                                    );
+                                                    let _ = crate::safety::SafetyGate::record_audit(
+                                                        self.db.conn(),
+                                                        actor,
+                                                        "playlist_delete",
+                                                        &target_json,
+                                                        None,
+                                                        Some("applied"),
+                                                    );
+                                                    self.emit(
+                                                        "proposal_applied",
+                                                        json!({
+                                                            "token": token,
+                                                            "action": "playlist_delete",
+                                                            "playlist_id": p.id
+                                                        }),
+                                                    );
+                                                    ok(json!({"deleted": true, "id": p.id}))
+                                                }
+                                                Err(e) => {
+                                                    let _ = crate::safety::SafetyGate::mark_applied(
+                                                        self.db.conn(),
+                                                        token,
+                                                        &e.to_string(),
+                                                    );
+                                                    err("runtime_error", &e.to_string(), true)
+                                                }
+                                            }
+                                        }
+                                        Err(e) => err(e.code(), &e.to_string(), false),
+                                    }
+                                }
                             }
+                        } else {
                             match self.db.playlist_delete(p.id) {
                                 Ok(()) => {
                                     self.audit("playlist_delete", sel);
-                                    self.emit(
-                                        "proposal_applied",
-                                        json!({"action": "playlist_delete", "playlist_id": p.id}),
-                                    );
                                     ok(json!({"deleted": true, "id": p.id}))
                                 }
                                 Err(e) => err("runtime_error", &e.to_string(), true),
@@ -3178,6 +3256,15 @@ fn track_from_input(input: &str) -> Result<Track, Fail> {
     if let Some(vid) = extract_video_id(s) {
         return Ok(Track::yt(&vid));
     }
+    let looks_like_path =
+        s.starts_with('/') || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/");
+    if looks_like_path {
+        return Err(Fail::new(
+            "not_found",
+            format!("file not found: {}", crate::redact::redact(s)),
+            false,
+        ));
+    }
     Err(Fail::new(
         "invalid_argument",
         format!(
@@ -3597,7 +3684,6 @@ pub fn run_foreground(cfg: DaemonConfig) -> Result<(), String> {
             load_gen: 0,
             autoplay_gen: Arc::new(AtomicU64::new(0)),
             last_progress: Instant::now(),
-            proposal_counter: 0,
             yt,
             active_radio_seed: row.active_radio_seed,
             active_mood: row.active_mood,
