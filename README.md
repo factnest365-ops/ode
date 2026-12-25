@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/factnest365-ops/ode/main/install.sh
 ```
 Pin a specific version or install path:
 ```sh
-ODE_VERSION=v0.1.0 ODE_INSTALL_DIR=/usr/local/bin \
+ODE_VERSION=v0.1.1 ODE_INSTALL_DIR=/usr/local/bin \
   curl -fsSL https://raw.githubusercontent.com/factnest365-ops/ode/main/install.sh | sh
 ```
 
