@@ -44,7 +44,7 @@ flowchart TD
 | `src/daemon/server.rs` | `oded` wake-on-demand daemon, Unix socket (`0600`), NDJSON event stream, RPC dispatch | Idle auto-exit; known refactor debt (currently ~3.6k lines, target split by domain). |
 | `src/daemon/http.rs` | Opt-in localhost HTTP/1.1 API | Bound to localhost only. |
 | `src/app.rs` | Core playback & queue state transitions | Single-threaded reducer logic; stale EOF guards. |
-| `src/player/` | `AudioBackend` trait, `opus_native` primary, `ffmpeg` fallback, LRU `audio_cache`, lock-free `envelope.rs` | Zero heap allocs in audio callback; zero FFT sidecar. |
+| `src/player/` | `AudioBackend` trait, `opus_native` primary, `ffmpeg` fallback, LRU `audio_cache`, atomic `envelope.rs` | Pre-allocated scratch buffer (short mutex in callback, no resize in steady state); zero FFT sidecar. |
 | `src/resolve/` | On-demand `yt-dlp` stream resolution | Reaped immediately (0 MB idle); never persist expiring URLs. |
 | `src/ytmusic/` | Direct InnerTube HTTP (`ureq` + `rustls`), `home.rs`, `explore.rs`, `sync.rs`, `mutate.rs`, `url_cache.rs` | Cookie reads rate-limited (`<= 1 req/s` + jitter + backoff); writes require `--confirm` (exit `4`). |
 | `src/spotify/` | Public playlist import & YT Music matcher | No Spotify login, playback, or recommendations. |

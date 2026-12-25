@@ -28,11 +28,24 @@ esac
 if [ -n "${ODE_VERSION:-}" ]; then
   TAG="$ODE_VERSION"
 else
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1)"
+  HTTP_CODE="$(curl -sSL -o /tmp/ode-release.json -w '%{http_code}' "https://api.github.com/repos/${REPO}/releases/latest" || true)"
+  if [ "$HTTP_CODE" = "404" ]; then
+    rm -f /tmp/ode-release.json
+    echo "error: no published GitHub Release found yet for ${REPO}." >&2
+    echo "Build from source instead:" >&2
+    echo "  cargo install --git https://github.com/${REPO}.git" >&2
+    exit 1
+  elif [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+    rm -f /tmp/ode-release.json
+    echo "error: GitHub API returned HTTP ${HTTP_CODE} while checking latest release." >&2
+    exit 1
+  fi
+  TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /tmp/ode-release.json | head -n 1)"
+  rm -f /tmp/ode-release.json
   if [ -z "$TAG" ]; then
     echo "error: could not determine latest release tag from GitHub." >&2
+    echo "Build from source instead:" >&2
+    echo "  cargo install --git https://github.com/${REPO}.git" >&2
     exit 1
   fi
 fi
