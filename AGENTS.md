@@ -7,7 +7,7 @@ Canonical spec: `docs/v1-spec.md`. (Supersedes `docs/scope.md` and `docs/build-p
 1. **Beauty / Design:** Studio Bento layout, zero sidebar clutter, hero cover art, restrained motion, crisp typography.
 2. **Fun:** Joyful music discovery, live music-reactive waveform, smooth transitions, zero friction from launch to listening.
 3. **Max Memory Efficiency:** Single tiny native Rust binary, strict RSS ceiling (`<= 68 MB` playing + UI open), zero sidecars, zero leaks.
-4. **Max Productivity:** Keyboard-first and mouse-complete, fast CLI JSON envelope for agents, wake-on-demand daemon, instant cold start.
+4. **Max Productivity:** Intuitive with both mouse and keyboard, fast CLI JSON envelope for agents, wake-on-demand daemon, instant cold start.
 
 ## Hard Product & Technical Invariants
 1. **One tiny native Rust binary** (`ode`):
