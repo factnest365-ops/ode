@@ -114,6 +114,8 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
         std::collections::HashSet::new();
     let (grid_art_tx, grid_art_rx) = channel::<String>();
     let mut last_tick = std::time::Instant::now();
+    let mut last_for_you_event_refresh: Option<std::time::Instant> = None;
+    let mut last_auto_radio_seed: Option<String> = None;
     let mut pending_art: Option<(
         String,
         std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
@@ -145,7 +147,36 @@ pub fn run_tui(paths: &Paths) -> Result<(), String> {
                                 state.status_message = None;
                             }
                             spawn_lyrics_refresh(&state, paths, &action_tx);
-                        } else if is_for_you_update && !state.for_you_loading {
+                            // Seed Up Next queue from YouTube Music radio once per new track
+                            // when the queue only contains the currently playing item.
+                            if state.session_queue_active && state.queue.len() <= 1 {
+                                if let Some(cur) = &state.current {
+                                    if cur.track.is_youtube_music()
+                                        && last_auto_radio_seed.as_deref()
+                                            != Some(cur.track.source_id.as_str())
+                                    {
+                                        last_auto_radio_seed = Some(cur.track.source_id.clone());
+                                        spawn_human_action(
+                                            paths,
+                                            &action_tx,
+                                            "radio",
+                                            json!({
+                                                "id": cur.track.source_id,
+                                                "count": 12,
+                                                "append": true
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if is_for_you_update
+                            && !state.for_you_loading
+                            && (state.tab == ActiveTab::Explore || state.for_you_items.is_empty())
+                            && last_for_you_event_refresh
+                                .map(|t| t.elapsed() >= Duration::from_secs(30))
+                                .unwrap_or(true)
+                        {
+                            last_for_you_event_refresh = Some(std::time::Instant::now());
                             state.for_you_loading = true;
                             spawn_for_you_refresh(paths, &action_tx);
                         }
