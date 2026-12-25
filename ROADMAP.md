@@ -15,11 +15,11 @@ Goal: reliable first five minutes and a green, reproducible release pipeline.
 - [x] Idle search hint in footer and now-playing views (#1).
 - [x] Stabilize `rerank_500_candidates_under_200ms` in debug CI + add release-mode 200 ms check (#9).
 - [ ] Add `concurrency:` cancel group in `.github/workflows/ci.yml` and enable required CI check on `main`.
-- [ ] Publish first real GitHub Release (`v0.1.1`) so `curl | sh` works end-to-end.
+- [ ] Publish first real GitHub Release (`v0.1.0`) so `curl | sh` works end-to-end.
 
 ## v0.2 — Feels Native & Effortless (Next)
 Goal: never stall playback control, make onboarding painless, and keep the codebase modular.
-- [ ] Move remaining blocking network calls (`browse_moods`, `radio`, `related`, `mood`, Spotify `search_songs`) off the reducer thread onto a bounded worker pool.
+- [ ] Move remaining blocking network calls (`browse_moods`, `radio`, `related`, `mood`, `self.yt.search_songs` during track resolution and Spotify import matching) off the reducer thread onto a bounded worker pool.
 - [ ] Split god-files into focused modules (`src/daemon/server.rs`, `src/ui/views.rs`, `src/ui/mod.rs`, `src/cli/mod.rs`).
 - [ ] Prefetch retry on transient error + time-based fallback when track duration is unknown.
 - [ ] Reducer health flag so a panic never leaves a zombie socket/accept loop.
