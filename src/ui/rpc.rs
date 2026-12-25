@@ -92,12 +92,20 @@ pub fn build_action_params(action: &str) -> Option<(&'static str, Value)> {
     }
 }
 
+const MAX_IN_FLIGHT_ACTIONS: usize = 16;
+static IN_FLIGHT_ACTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub fn spawn_human_action(
     paths: &Paths,
     action_tx: &Sender<ActionOutcome>,
     method: &str,
     mut params: Value,
 ) {
+    if IN_FLIGHT_ACTIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_IN_FLIGHT_ACTIONS
+    {
+        IN_FLIGHT_ACTIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        return;
+    }
     if let Some(obj) = params.as_object_mut() {
         obj.entry("actor")
             .or_insert_with(|| Value::String("human".to_string()));
@@ -108,6 +116,7 @@ pub fn spawn_human_action(
     std::thread::spawn(move || {
         let client = SocketClient::new(p);
         let resp = client.call(&m, params);
+        IN_FLIGHT_ACTIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         let _ = tx.send(ActionOutcome { method: m, resp });
     });
 }
