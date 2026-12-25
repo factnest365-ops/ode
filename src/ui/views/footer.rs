@@ -80,7 +80,10 @@ pub fn render_player_deck(
                 };
                 (c.track.title.clone(), s)
             }
-            None => ("Nothing playing".to_string(), "press / to search".to_string()),
+            None => (
+                "Nothing playing".to_string(),
+                "press / to search".to_string(),
+            ),
         };
         let repeat_glyph = match state.repeat {
             RepeatMode::Off => "·",
