@@ -34,6 +34,7 @@ impl Paths {
     pub fn ensure(&self) -> std::io::Result<()> {
         for d in [&self.config_dir, &self.state_dir, &self.cache_dir] {
             std::fs::create_dir_all(d)?;
+            set_private_mode(d, 0o700);
         }
         Ok(())
     }
@@ -49,6 +50,23 @@ impl Paths {
     }
     pub fn log_path(&self) -> PathBuf {
         self.state_dir.join("ode.log")
+    }
+}
+
+/// Restrict a file or directory's POSIX permissions (no-op on non-Unix).
+pub fn set_private_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
     }
 }
 

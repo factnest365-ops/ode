@@ -280,7 +280,9 @@ impl StreamOwner {
                                                 }
                                             }
                                         },
-                                        |_err| {},
+                                        move |err| {
+                                            eprintln!("ode audio stream error: {err}");
+                                        },
                                         None,
                                     )
                                     .map_err(|e| format!("failed to build output stream: {e}"))?;
