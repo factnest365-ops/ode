@@ -8,6 +8,9 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Canonical source name for tracks backed by YouTube Music.
+pub const YOUTUBE_MUSIC_SOURCE: &str = "youtube_music";
+
 /// Canonical track persisted in SQLite. Never holds an expiring stream URL:
 /// for YouTube, `source_url` is the canonical watch URL; resolution happens
 /// fresh at play time.
@@ -30,7 +33,7 @@ impl Track {
     pub fn yt(video_id: &str) -> Self {
         Track {
             id: format!("yt:{video_id}"),
-            source: "youtube_music".to_string(),
+            source: YOUTUBE_MUSIC_SOURCE.to_string(),
             source_id: video_id.to_string(),
             source_url: format!("https://music.youtube.com/watch?v={video_id}"),
             title: video_id.to_string(),
@@ -65,6 +68,10 @@ impl Track {
 
     pub fn is_local(&self) -> bool {
         self.source == "local"
+    }
+
+    pub fn is_youtube_music(&self) -> bool {
+        self.source == YOUTUBE_MUSIC_SOURCE
     }
 }
 

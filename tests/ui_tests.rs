@@ -144,6 +144,38 @@ fn helpers_and_event_reducer_work() {
 }
 
 #[test]
+fn for_you_loading_clears_on_rpc_failures() {
+    use ode::ui::rpc::apply_action_outcome;
+    use ode::ui::ActionOutcome;
+
+    let mut state = UiState {
+        for_you_loading: true,
+        ..Default::default()
+    };
+    apply_action_outcome(
+        &mut state,
+        ActionOutcome {
+            method: "for_you".into(),
+            resp: Err("daemon unavailable".into()),
+        },
+    );
+    assert!(!state.for_you_loading);
+
+    state.for_you_loading = true;
+    apply_action_outcome(
+        &mut state,
+        ActionOutcome {
+            method: "for_you".into(),
+            resp: Ok(json!({
+                "ok": false,
+                "error": {"code": "network_error", "message": "offline"}
+            })),
+        },
+    );
+    assert!(!state.for_you_loading);
+}
+
+#[test]
 fn ui_action_params_match_daemon_contract() {
     use ode::ui::build_action_params;
     let (m, p) = build_action_params("seek:back").unwrap();
@@ -174,6 +206,12 @@ fn ui_action_params_match_daemon_contract() {
     assert_eq!(m, "for_you");
     assert_eq!(p["count"], 25);
     assert_eq!(p["enqueue"], true);
+    let (m, p) = build_action_params("shuffle:toggle").unwrap();
+    assert_eq!(m, "queue_shuffle");
+    assert_eq!(p["mode"], "toggle");
+    let (m, p) = build_action_params("clear:played").unwrap();
+    assert_eq!(m, "queue_clear");
+    assert_eq!(p["played"], true);
 }
 
 #[test]
@@ -256,7 +294,7 @@ fn for_you_view_renders_items_and_empty_state() {
 
     s.for_you_items.push(ode::ui::state::ForYouItem {
         track_id: "yt:abc".into(),
-        source: "yt".into(),
+        source: "youtube_music".into(),
         input: "abc".into(),
         title: "Veridis Quo".into(),
         artist: "Daft Punk".into(),
@@ -351,7 +389,7 @@ fn hit_map_covers_all_controls_and_lists() {
     });
     s.for_you_items.push(ode::ui::state::ForYouItem {
         track_id: "yt:fy1".into(),
-        source: "yt".into(),
+        source: "youtube_music".into(),
         input: "fy1".into(),
         title: "Instant Crush".into(),
         artist: "Daft Punk".into(),

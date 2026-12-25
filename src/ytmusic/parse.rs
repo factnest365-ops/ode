@@ -2,7 +2,7 @@
 //!
 //! Drops raw JSON immediately and keeps only compact `Track` / DTO structs.
 
-use crate::types::{now_unix, Track};
+use crate::types::{now_unix, Track, YOUTUBE_MUSIC_SOURCE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -200,7 +200,7 @@ pub fn parse_responsive_item(r: &Value) -> Option<SearchItem> {
             let (artist, album, duration_secs) = parse_meta_segments(r, &subtitle);
             let track = Track {
                 id: format!("yt:{video_id}"),
-                source: "youtube_music".to_string(),
+                source: YOUTUBE_MUSIC_SOURCE.to_string(),
                 source_id: video_id.to_string(),
                 source_url: format!("https://music.youtube.com/watch?v={video_id}"),
                 title,
@@ -496,7 +496,7 @@ fn parse_panel_video(r: &Value) -> Option<Track> {
         .map(str::to_string);
     Some(Track {
         id: format!("yt:{video_id}"),
-        source: "youtube_music".to_string(),
+        source: YOUTUBE_MUSIC_SOURCE.to_string(),
         source_id: video_id.to_string(),
         source_url: format!("https://music.youtube.com/watch?v={video_id}"),
         title,
